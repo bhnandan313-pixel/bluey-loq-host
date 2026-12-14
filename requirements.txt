@@ -1,0 +1,8 @@
+PySide6>=6.7.0
+websockets>=12.0
+mss>=9.0.1
+Pillow>=10.3.0
+pynput>=1.7.7
+pyautogui>=0.9.54
+pygetwindow>=0.0.9
+qrcode>=7.4.2
