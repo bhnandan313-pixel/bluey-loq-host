@@ -5,6 +5,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from agent_pipeline import openrouter_payload_defaults
+
 _CONTEXT_MARKERS = (
     "context length",
     "context_length",
@@ -264,6 +266,7 @@ class OpenRouterProvider:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         api_key: str,
+        lane: str = "simple",
     ) -> dict[str, Any]:
         if not api_key:
             raise ProviderError(
@@ -277,6 +280,7 @@ class OpenRouterProvider:
             "messages": messages,
             "stream": False,
         }
+        body.update(openrouter_payload_defaults(lane))
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"

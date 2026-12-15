@@ -271,6 +271,42 @@ class ActionExecutor:
                     "error": "PyAutoGUI fail-safe triggered (cursor is in a screen corner).",
                 }
 
+    def prepare_smooth_action(self, msg: dict[str, Any]) -> dict[str, Any]:
+        action = str(msg.get("action", ""))
+        with self.safety_state.action_guard() as frozen:
+            if frozen:
+                return {
+                    "type": "action_result",
+                    "status": "frozen",
+                    "action": action,
+                    "error": "Host is frozen; input actions are disabled.",
+                }
+            approval = self._approval_result(msg)
+            if approval is not None:
+                return approval
+
+            try:
+                pyautogui.failSafeCheck()
+            except pyautogui.FailSafeException:
+                return {
+                    "type": "action_result",
+                    "status": "error",
+                    "action": action,
+                    "error": "PyAutoGUI fail-safe triggered (cursor is in a screen corner).",
+                }
+
+            coords = self._parse_coords(msg, action)
+            if isinstance(coords, dict):
+                return coords
+            x, y = coords
+            return {
+                "type": "action_preflight",
+                "status": "ready",
+                "action": action,
+                "x": x,
+                "y": y,
+            }
+
     def _parse_coords(self, msg: dict[str, Any], action: str) -> tuple[int, int] | dict[str, Any]:
         screen_w, screen_h = get_primary_screen_size()
         try:
@@ -296,18 +332,9 @@ class ActionExecutor:
 
     def _execute_action(self, msg: dict[str, Any]) -> dict[str, Any]:
         action = msg.get("action")
-        confirmed = msg.get("confirmed") is True
-
-        if action in ("click", "double_click", "right_click", "type", "hotkey"):
-            risky, win_title = self._is_high_risk_context()
-            if risky and not confirmed:
-                return {
-                    "type": "action_result",
-                    "status": "needs_confirmation",
-                    "action": action,
-                    "reason": f"Active window '{win_title}' requires explicit confirmation.",
-                    "window_title": win_title,
-                }
+        approval = self._approval_result(msg)
+        if approval is not None:
+            return approval
 
         if action in ("click", "double_click", "right_click"):
             coords = self._parse_coords(msg, action)
@@ -419,3 +446,17 @@ class ActionExecutor:
             "action": str(action or ""),
             "error": f"Unknown action: {action}",
         }
+
+    def _approval_result(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        action = msg.get("action")
+        if action in ("click", "double_click", "right_click", "type", "hotkey"):
+            risky, win_title = self._is_high_risk_context()
+            if risky and msg.get("confirmed") is not True:
+                return {
+                    "type": "action_result",
+                    "status": "needs_confirmation",
+                    "action": action,
+                    "reason": f"Active window '{win_title}' requires explicit confirmation.",
+                    "window_title": win_title,
+                }
+        return None

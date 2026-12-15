@@ -15,8 +15,9 @@ from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSock
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
-from agent_runner import AgentRunner, OverlayLike
+from agent_runner import AgentRunner
 from config import CONFIG, SETTINGS, get_lan_ipv4
+from cursor_engine import SmoothCursorEngine
 from providers import (
     GitHubModelsProvider,
     OllamaProvider,
@@ -78,9 +79,15 @@ def require_localhost(request: Request) -> None:
 
 
 class BlueyHostRuntime:
-    def __init__(self, overlay: OverlayLike, safety_state: HostSafetyState):
+    def __init__(
+        self,
+        overlay: Any,
+        safety_state: HostSafetyState,
+        cursor: SmoothCursorEngine | None = None,
+    ):
         self.overlay = overlay
         self.safety_state = safety_state
+        self.cursor = cursor if cursor is not None else SmoothCursorEngine(overlay=overlay)
         self.http_client = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16)
         )
@@ -104,6 +111,9 @@ class BlueyHostRuntime:
             ui_grounding=self.ui_grounding,
             overlay=overlay,
             action_executor=self.action_executor,
+            cursor=self.cursor,
+            safety_state=safety_state,
+            broadcast_fn=self.broadcast_phones,
         )
         self.mouse_tracker = MouseStreamTracker(CONFIG.mouse_fps)
 
@@ -111,6 +121,7 @@ class BlueyHostRuntime:
         self.dashboard_clients: set[WebSocket] = set()
         self.pending_approvals: dict[str, PendingApproval] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
+        self.cursor_telemetry_task: asyncio.Task[None] | None = None
         self.recent_events: list[dict[str, Any]] = []
         self._agent_lock = asyncio.Lock()
 
@@ -180,7 +191,12 @@ class BlueyHostRuntime:
         await self.broadcast_dashboard({"type": "activity", "entry": entry})
 
     async def set_frozen(self, frozen: bool, source: str = "host") -> None:
-        self.overlay.set_frozen(frozen)
+        self.safety_state.set_frozen(frozen)
+        if frozen:
+            self.hide_pointer()
+        await self._broadcast_frozen_state(source)
+
+    async def _broadcast_frozen_state(self, source: str) -> None:
         state = self.safety_state.frozen
         await self.broadcast_phones({"type": "freeze_status", "frozen": state})
         await self.broadcast_dashboard({"type": "status", "status": self.public_status()})
@@ -190,9 +206,23 @@ class BlueyHostRuntime:
         )
 
     def set_frozen_threadsafe(self, frozen: bool, source: str = "hotkey") -> None:
-        self.overlay.set_frozen(frozen)
+        self.safety_state.set_frozen(frozen)
+        if frozen:
+            self.hide_pointer()
         if self.loop and self.loop.is_running() and not self.loop.is_closed():
-            asyncio.run_coroutine_threadsafe(self.set_frozen(frozen, source), self.loop)
+            asyncio.run_coroutine_threadsafe(
+                self._broadcast_frozen_state(source), self.loop
+            )
+
+    def hide_pointer(self) -> None:
+        if hasattr(self.overlay, "hide_pointer"):
+            self.overlay.hide_pointer()
+        elif hasattr(self.overlay, "set_hint"):
+            self.overlay.set_hint("")
+            if not self._agent_lock.locked() and hasattr(self.overlay, "hide"):
+                self.overlay.hide()
+        elif hasattr(self.overlay, "hide"):
+            self.overlay.hide()
 
     def _prune_expired_approvals(self) -> None:
         now = time.monotonic()
@@ -233,9 +263,7 @@ class BlueyHostRuntime:
             }
         approved_payload = dict(record.action_payload)
         approved_payload["confirmed"] = True
-        result = await asyncio.to_thread(
-            self.action_executor.execute_action, approved_payload
-        )
+        result = await self.agent_runner.execute_action_payload(approved_payload)
         await self.push_dashboard_event(
             "action",
             f"Confirmed {approved_payload.get('action')} -> {result.get('status')}",
@@ -262,84 +290,89 @@ class BlueyHostRuntime:
             }
 
         async with self._agent_lock:
-            async def on_progress(update: dict[str, Any]) -> None:
-                if phone_ws is not None:
-                    try:
-                        await phone_ws.send_text(json.dumps(update))
-                    except Exception:
-                        pass
-                stage = update.get("stage", "")
-                if stage == "routed":
-                    await self.push_dashboard_event(
-                        "route",
-                        f"Lane: {update.get('lane')} ({update.get('reason')})",
-                        update,
-                    )
-                elif stage == "model_race":
-                    racers = ", ".join(update.get("racers") or [])
-                    await self.push_dashboard_event(
-                        "race",
-                        f"Racing [{racers}] on {update.get('lane')}",
-                        update,
-                    )
-                elif stage == "model_fallback":
-                    await self.push_dashboard_event(
-                        "fallback",
-                        f"Failover: {update.get('from_model')} ({update.get('reason')}) -> {update.get('to_model')}",
-                        update,
-                    )
-                elif stage == "model_won":
-                    await self.push_dashboard_event(
-                        "winner",
-                        f"Winner: {update.get('provider')}/{update.get('model')} in {update.get('latency_ms')} ms",
-                        update,
-                    )
-                elif stage == "tool_call":
-                    await self.push_dashboard_event(
-                        "tool",
-                        f"Tool step {update.get('step')}: {update.get('tool')}",
-                        update,
-                    )
+            self.cursor.set_working(True, "Bluey: Thinking…")
 
             try:
-                outcome = await self.agent_runner.run_turn(
-                    prompt=prompt,
-                    image_b64=image_b64,
-                    force_lane=lane,
-                    on_update=on_progress,
-                )
-            except (ProviderError, ValueError) as exc:
-                await self.push_dashboard_event("error", str(exc))
-                return {
-                    "type": "agent_result",
-                    "status": "error",
-                    "error": str(exc),
-                }
+                async def on_progress(update: dict[str, Any]) -> None:
+                    if phone_ws is not None:
+                        try:
+                            await phone_ws.send_text(json.dumps(update))
+                        except Exception:
+                            pass
+                    stage = update.get("stage", "")
+                    if stage == "routed":
+                        await self.push_dashboard_event(
+                            "route",
+                            f"Lane: {update.get('lane')} ({update.get('reason')})",
+                            update,
+                        )
+                    elif stage == "model_race":
+                        racers = ", ".join(update.get("racers") or [])
+                        await self.push_dashboard_event(
+                            "race",
+                            f"Racing [{racers}] on {update.get('lane')}",
+                            update,
+                        )
+                    elif stage == "model_fallback":
+                        await self.push_dashboard_event(
+                            "fallback",
+                            f"Failover: {update.get('from_model')} ({update.get('reason')}) -> {update.get('to_model')}",
+                            update,
+                        )
+                    elif stage == "model_won":
+                        await self.push_dashboard_event(
+                            "winner",
+                            f"Winner: {update.get('provider')}/{update.get('model')} in {update.get('latency_ms')} ms",
+                            update,
+                        )
+                    elif stage == "tool_call":
+                        await self.push_dashboard_event(
+                            "tool",
+                            f"Tool step {update.get('step')}: {update.get('tool')}",
+                            update,
+                        )
 
-            payload: dict[str, Any] = {
-                "type": "agent_result",
-                "status": outcome.status,
-                "reply": outcome.reply,
-                "lane": outcome.lane,
-                "provider": outcome.winner_provider,
-                "model": outcome.winner_model,
-                "latency_ms": outcome.latency_ms,
-                "tool_calls": outcome.tool_calls,
-                "attempts": outcome.attempts,
-            }
-            if outcome.status == "needs_confirmation" and outcome.pending_action:
-                win_title = str((outcome.action_result or {}).get("window_title", ""))
-                pending_id = self.create_pending_approval(outcome.pending_action, win_title)
-                payload["pending_id"] = pending_id
-                payload["pending_action"] = outcome.pending_action
-                payload["action_result"] = outcome.action_result
-                await self.push_dashboard_event(
-                    "approval",
-                    f"Paused for phone approval: {outcome.pending_action.get('action')} on {win_title}",
-                )
-            elif outcome.action_result:
-                payload["action_result"] = outcome.action_result
-            return payload
+                try:
+                    outcome = await self.agent_runner.run_turn(
+                        prompt=prompt,
+                        image_b64=image_b64,
+                        force_lane=lane,
+                        on_update=on_progress,
+                    )
+                except (ProviderError, ValueError) as exc:
+                    await self.push_dashboard_event("error", str(exc))
+                    return {
+                        "type": "agent_result",
+                        "status": "error",
+                        "error": str(exc),
+                    }
+
+                payload: dict[str, Any] = {
+                    "type": "agent_result",
+                    "status": outcome.status,
+                    "reply": outcome.reply,
+                    "lane": outcome.lane,
+                    "provider": outcome.winner_provider,
+                    "model": outcome.winner_model,
+                    "latency_ms": outcome.latency_ms,
+                    "tool_calls": outcome.tool_calls,
+                    "attempts": outcome.attempts,
+                }
+                if outcome.status == "needs_confirmation" and outcome.pending_action:
+                    win_title = str((outcome.action_result or {}).get("window_title", ""))
+                    pending_id = self.create_pending_approval(outcome.pending_action, win_title)
+                    payload["pending_id"] = pending_id
+                    payload["pending_action"] = outcome.pending_action
+                    payload["action_result"] = outcome.action_result
+                    await self.push_dashboard_event(
+                        "approval",
+                        f"Paused for phone approval: {outcome.pending_action.get('action')} on {win_title}",
+                    )
+                elif outcome.action_result:
+                    payload["action_result"] = outcome.action_result
+                return payload
+            finally:
+                self.cursor.set_working(False)
 
     async def handle_phone_command(self, ws: WebSocket, msg: dict[str, Any]) -> None:
         cmd = msg.get("cmd")
@@ -356,19 +389,37 @@ class BlueyHostRuntime:
                 await ws.send_text(json.dumps({"type": "error", "error": "Invalid point_to coordinates."}))
                 return
             hint = str(msg.get("hint", "") or "")
-            moved = self.overlay.request_move(x, y, hint)
-            if not moved:
+            if self.safety_state.frozen:
+                await ws.send_text(
+                    json.dumps({"type": "pointer_result", "cmd": "point_to", "status": "frozen"})
+                )
+                return
+            moved_x, moved_y = await self.cursor.smooth_move_norm(
+                x,
+                y,
+                hint=hint,
+                broadcast_fn=self.broadcast_phones,
+            )
+            if self.safety_state.frozen:
                 await ws.send_text(
                     json.dumps({"type": "pointer_result", "cmd": "point_to", "status": "frozen"})
                 )
                 return
             await ws.send_text(
-                json.dumps({"type": "ack", "cmd": "point_to", "status": "ok", "x": x, "y": y})
+                json.dumps(
+                    {
+                        "type": "ack",
+                        "cmd": "point_to",
+                        "status": "ok",
+                        "x": moved_x,
+                        "y": moved_y,
+                    }
+                )
             )
             return
 
         if cmd == "hide_pointer":
-            self.overlay.hide_pointer()
+            self.hide_pointer()
             await ws.send_text(json.dumps({"type": "ack", "cmd": "hide_pointer", "status": "ok"}))
             return
 
@@ -436,6 +487,10 @@ class BlueyHostRuntime:
         await ws.send_text(json.dumps({"type": "error", "error": f"Unknown cmd: {cmd}"}))
 
     async def shutdown(self) -> None:
+        if self.cursor_telemetry_task is not None:
+            self.cursor_telemetry_task.cancel()
+            await asyncio.gather(self.cursor_telemetry_task, return_exceptions=True)
+            self.cursor_telemetry_task = None
         self.mouse_tracker.stop()
         await self.http_client.aclose()
 
@@ -445,11 +500,15 @@ def create_app(runtime: BlueyHostRuntime) -> FastAPI:
     async def lifespan(_: FastAPI):
         runtime.loop = asyncio.get_running_loop()
         runtime.mouse_tracker.start(runtime.loop, runtime.broadcast_phones)
-        await runtime.push_dashboard_event(
-            "system",
-            f"Bluey Host online at {runtime.pairing_url().split('?')[0]}",
+        runtime.cursor_telemetry_task = asyncio.create_task(
+            runtime.cursor.run_telemetry_loop(runtime.broadcast_phones),
+            name="cursor-telemetry",
         )
         try:
+            await runtime.push_dashboard_event(
+                "system",
+                f"Bluey Host online at {runtime.pairing_url().split('?')[0]}",
+            )
             yield
         finally:
             await runtime.shutdown()

@@ -1,3 +1,7 @@
+from cursor_engine import enable_dpi_awareness
+
+enable_dpi_awareness()
+
 import logging
 import sys
 import threading
@@ -10,7 +14,8 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from config import CONFIG
-from overlay import GhostPointerOverlay
+from cursor_engine import SmoothCursorEngine
+from overlay import BlueyWindowsOverlay
 from screen_and_input import HostSafetyState
 from server import BlueyHostRuntime, create_app
 
@@ -39,10 +44,14 @@ def main() -> None:
     app.setQuitOnLastWindowClosed(False)
 
     safety_state = HostSafetyState()
-    overlay = GhostPointerOverlay(safety_state=safety_state)
-    overlay.show()
+    overlay = BlueyWindowsOverlay()
+    cursor = SmoothCursorEngine(overlay=overlay)
 
-    runtime = BlueyHostRuntime(overlay=overlay, safety_state=safety_state)
+    runtime = BlueyHostRuntime(
+        overlay=overlay,
+        safety_state=safety_state,
+        cursor=cursor,
+    )
     fastapi_app = create_app(runtime)
 
     ssl_kwargs: dict[str, str] = {}

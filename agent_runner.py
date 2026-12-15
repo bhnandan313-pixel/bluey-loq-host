@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
-from config import CONFIG
+from agent_pipeline import MAX_AGENT_STEPS, SessionTaskMemory
 from providers import ProviderError
 from router import ModelRacer, classify_task
 
@@ -127,11 +127,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
-class OverlayLike(Protocol):
-    def request_move(self, x: float, y: float, hint: str) -> bool: ...
-    def hide_pointer(self) -> None: ...
-
-
 class ScreenCaptureLike(Protocol):
     def capture_jpeg_base64(self) -> dict[str, Any]: ...
 
@@ -142,6 +137,32 @@ class UiGroundingLike(Protocol):
 
 class ActionExecutorLike(Protocol):
     def execute_action(self, msg: dict[str, Any]) -> dict[str, Any]: ...
+    def prepare_smooth_action(self, msg: dict[str, Any]) -> dict[str, Any]: ...
+
+
+class SafetyStateLike(Protocol):
+    @property
+    def frozen(self) -> bool: ...
+
+
+class CursorLike(Protocol):
+    async def smooth_move_norm(
+        self,
+        nx: float,
+        ny: float,
+        hint: str | None = None,
+        broadcast_fn: Callable[[dict], Awaitable[None]] | None = None,
+    ) -> tuple[float, float]: ...
+
+    async def smooth_click_norm(
+        self,
+        nx: float,
+        ny: float,
+        button: str = "left",
+        clicks: int = 1,
+        hint: str | None = None,
+        broadcast_fn: Callable[[dict], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -275,13 +296,55 @@ class ToolRegistry:
         self,
         screen_service: ScreenCaptureLike,
         ui_grounding: UiGroundingLike,
-        overlay: OverlayLike,
+        overlay: Any,
         action_executor: ActionExecutorLike,
+        cursor: CursorLike,
+        safety_state: SafetyStateLike,
+        broadcast_fn: ProgressCallback,
     ):
         self.screen_service = screen_service
         self.ui_grounding = ui_grounding
         self.overlay = overlay
         self.action_executor = action_executor
+        self.cursor = cursor
+        self.safety_state = safety_state
+        self.broadcast_fn = broadcast_fn
+
+    async def execute_action_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        action = payload.get("action")
+        if action not in ("click", "double_click", "right_click"):
+            return await asyncio.to_thread(self.action_executor.execute_action, payload)
+
+        prepared = await asyncio.to_thread(
+            self.action_executor.prepare_smooth_action, payload
+        )
+        if prepared.get("status") != "ready":
+            return prepared
+
+        button = "right" if action == "right_click" else "left"
+        clicks = 2 if action == "double_click" else 1
+        cursor_result = await self.cursor.smooth_click_norm(
+            float(payload["x"]),
+            float(payload["y"]),
+            button=button,
+            clicks=clicks,
+            hint=action.replace("_", " "),
+            broadcast_fn=self.broadcast_fn,
+        )
+        if cursor_result.get("status") != "ok":
+            return {
+                "type": "action_result",
+                "status": cursor_result.get("status", "error"),
+                "action": action,
+                "error": cursor_result.get("error", "Cursor action did not complete."),
+            }
+        return {
+            "type": "action_result",
+            "status": "ok",
+            "action": action,
+            "x": prepared["x"],
+            "y": prepared["y"],
+        }
 
     async def execute(self, name: str, arguments: dict[str, Any]) -> ToolExecution:
         if "__parse_error__" in arguments:
@@ -315,15 +378,28 @@ class ToolRegistry:
             x = max(0.0, min(1.0, x))
             y = max(0.0, min(1.0, y))
             hint = str(arguments.get("hint", "") or "")
-            moved = self.overlay.request_move(x, y, hint)
-            if not moved:
+            if self.safety_state.frozen:
                 return ToolExecution(
                     {"type": "pointer_result", "cmd": "point_to", "status": "frozen"}
                 )
-            return ToolExecution({"type": "ack", "cmd": "point_to", "x": x, "y": y})
+            moved_x, moved_y = await self.cursor.smooth_move_norm(
+                x, y, hint=hint, broadcast_fn=self.broadcast_fn
+            )
+            if self.safety_state.frozen:
+                return ToolExecution(
+                    {"type": "pointer_result", "cmd": "point_to", "status": "frozen"}
+                )
+            return ToolExecution(
+                {"type": "ack", "cmd": "point_to", "x": moved_x, "y": moved_y}
+            )
 
         if name == "hide_pointer":
-            self.overlay.hide_pointer()
+            if hasattr(self.overlay, "hide_pointer"):
+                self.overlay.hide_pointer()
+            elif hasattr(self.overlay, "set_hint"):
+                self.overlay.set_hint("")
+            elif hasattr(self.overlay, "hide"):
+                self.overlay.hide()
             return ToolExecution({"type": "ack", "cmd": "hide_pointer"})
 
         if name == "action":
@@ -376,7 +452,7 @@ class ToolRegistry:
                     )
                 payload["clicks"] = max(-MAX_SCROLL_CLICKS, min(MAX_SCROLL_CLICKS, clicks))
 
-            result = await asyncio.to_thread(self.action_executor.execute_action, payload)
+            result = await self.execute_action_payload(payload)
             pending = payload if result.get("status") == "needs_confirmation" else None
             return ToolExecution(result=result, pending_action=pending)
 
@@ -389,12 +465,27 @@ class AgentRunner:
         racer: ModelRacer,
         screen_service: ScreenCaptureLike,
         ui_grounding: UiGroundingLike,
-        overlay: OverlayLike,
+        overlay: Any,
         action_executor: ActionExecutorLike,
+        cursor: CursorLike,
+        safety_state: SafetyStateLike,
+        broadcast_fn: ProgressCallback,
     ):
         self.racer = racer
-        self.tools = ToolRegistry(screen_service, ui_grounding, overlay, action_executor)
-        self.max_steps = CONFIG.agent_max_steps
+        self.tools = ToolRegistry(
+            screen_service,
+            ui_grounding,
+            overlay,
+            action_executor,
+            cursor,
+            safety_state,
+            broadcast_fn,
+        )
+        self.max_steps = MAX_AGENT_STEPS
+        self.session_memory = SessionTaskMemory()
+
+    async def execute_action_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self.tools.execute_action_payload(payload)
 
     async def _emit(self, cb: ProgressCallback | None, payload: dict[str, Any]) -> None:
         if cb is not None:
@@ -411,20 +502,31 @@ class AgentRunner:
             raise ValueError("prompt must be a non-empty string.")
         clean_prompt = prompt.strip()
         normalized_image = _validate_image(image_b64)
+        resolved_prompt, memory_lane = self.session_memory.resolve_prompt_and_lane(
+            clean_prompt, force_lane
+        )
+        memory_force_lane = force_lane
+        if memory_force_lane is None and memory_lane in ("vision", "tool_calling"):
+            memory_force_lane = memory_lane
 
         classification = classify_task(
-            clean_prompt,
+            resolved_prompt,
             has_image=normalized_image is not None,
-            force_lane=force_lane,
+            force_lane=memory_force_lane,
         )
         active_lane = classification.lane
+        if active_lane in ("vision", "tool_calling") and resolved_prompt == clean_prompt:
+            self.session_memory.last_goal = clean_prompt
+            self.session_memory.last_lane = active_lane
+            self.session_memory.completed_steps.clear()
+            self.session_memory.interrupted_by_limit = False
         tools_for_turn = TOOL_DEFINITIONS if classification.use_tools else None
         sys_prompt = TOOL_SYSTEM_PROMPT if classification.use_tools else TEXT_SYSTEM_PROMPT
 
-        user_content: Any = clean_prompt
+        user_content: Any = resolved_prompt
         if normalized_image is not None:
             user_content = [
-                {"type": "text", "text": clean_prompt},
+                {"type": "text", "text": resolved_prompt},
                 {
                     "type": "image_url",
                     "image_url": {"url": f"data:image/jpeg;base64,{normalized_image}"},
@@ -478,6 +580,7 @@ class AgentRunner:
                 reply = _extract_reply_text(race_result.message)
                 if not reply:
                     reply = "Completed without additional text."
+                self.session_memory.record_turn(clean_prompt, reply)
                 return AgentTurnOutcome(
                     status="ok",
                     reply=reply,
@@ -490,9 +593,12 @@ class AgentRunner:
                 )
 
             if calls_used + len(calls) > self.max_steps:
+                self.session_memory.interrupted_by_limit = True
+                reply = f"Stopped after reaching the {self.max_steps}-tool-call safety limit."
+                self.session_memory.record_turn(clean_prompt, reply)
                 return AgentTurnOutcome(
                     status="max_steps",
-                    reply=f"Stopped after reaching the {self.max_steps}-tool-call safety limit.",
+                    reply=reply,
                     lane=active_lane,
                     winner_provider=last_winner_provider,
                     winner_model=last_winner_model,
@@ -517,6 +623,9 @@ class AgentRunner:
                 )
                 execution = await self.tools.execute(call.name, call.arguments)
                 safe_result = _result_for_model(execution.result)
+                self.session_memory.record_step(
+                    f"{call.name}: {execution.result.get('status') or execution.result.get('type') or 'completed'}"
+                )
                 await self._emit(
                     on_update,
                     {
@@ -528,6 +637,7 @@ class AgentRunner:
                 )
 
                 if execution.result.get("status") == "needs_confirmation":
+                    self.session_memory.record_turn(clean_prompt, "Action paused for confirmation.")
                     return AgentTurnOutcome(
                         status="needs_confirmation",
                         lane=active_lane,
@@ -540,6 +650,7 @@ class AgentRunner:
                         attempts=all_attempts,
                     )
                 if execution.result.get("status") == "frozen":
+                    self.session_memory.record_turn(clean_prompt, "Action stopped because input is frozen.")
                     return AgentTurnOutcome(
                         status="frozen",
                         lane=active_lane,

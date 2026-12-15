@@ -169,6 +169,7 @@ class ModelRacer:
         self,
         provider: str,
         model: str,
+        lane: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
     ) -> tuple[dict[str, Any], int]:
@@ -180,6 +181,7 @@ class ModelRacer:
                 messages=messages,
                 tools=tools,
                 api_key=self.settings.get_secret("openrouter"),
+                lane=lane,
             )
         elif provider == "ollama":
             message = await self.ollama.complete(
@@ -240,7 +242,7 @@ class ModelRacer:
             provider = target["provider"]
             model = target["model"]
             task = asyncio.create_task(
-                self._invoke_single(provider, model, messages, tools),
+                self._invoke_single(provider, model, lane, messages, tools),
                 name=f"race:{provider}:{model}",
             )
             active_tasks[task] = (provider, model, time.perf_counter())
