@@ -33,7 +33,9 @@ class BlueyHostServer:
         qr = qrcode.QRCode(border=1)
         qr.add_data(uri)
         qr.make(fit=True)
-        qr.print_ascii(invert=True)
+        matrix = qr.get_matrix()
+        for row in matrix:
+            print("".join("##" if cell else "  " for cell in row))
 
     async def broadcast(self, payload: dict[str, Any]):
         if not self.clients:
