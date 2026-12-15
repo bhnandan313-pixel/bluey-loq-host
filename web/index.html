@@ -1,0 +1,795 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bluey LOQ Host — Tactical Control</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --panel: #0f172a;
+      --panel-2: #162038;
+      --border: #253454;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(7, 11, 20, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .dot {
+      width: 12px; height: 12px; border-radius: 50%;
+      background: var(--green); box-shadow: 0 0 10px var(--green);
+    }
+    .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.4px; }
+    .header-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .pill {
+      padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    }
+    .pill.ok { border-color: #166534; color: #86efac; }
+    .pill.warn { border-color: #92400e; color: #fcd34d; }
+    .pill.danger { border-color: #991b1b; color: #fca5a5; background: #2d1215; }
+
+    main {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 20px;
+    }
+    @media (max-width: 1020px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .stack { display: flex; flex-direction: column; gap: 18px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 14px;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: var(--accent);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    input, select, textarea {
+      width: 100%;
+      background: #080e1c;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none; border-color: var(--accent);
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .row > .grow { flex: 1; min-width: 140px; }
+    button {
+      background: #1d4ed8;
+      color: #fff;
+      border: 1px solid #2563eb;
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    button:hover { background: #2563eb; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary { background: var(--panel-2); border-color: var(--border); color: var(--text); }
+    button.secondary:hover { background: #1e2d4d; }
+    button.danger { background: #991b1b; border-color: #dc2626; }
+    button.danger:hover { background: #b91c1c; }
+    button.sm { padding: 4px 8px; font-size: 11.5px; }
+
+    .qr-wrap {
+      display: flex; flex-direction: column; align-items: center; gap: 10px;
+      background: #080e1c; border-radius: 10px; padding: 14px; border: 1px solid var(--border);
+    }
+    .qr-wrap img {
+      width: 210px; height: 210px; border-radius: 8px; background: #fff; padding: 6px;
+    }
+    .url-box {
+      width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px;
+      word-break: break-all; color: #cbd5e1; background: var(--panel); padding: 8px;
+      border-radius: 6px; border: 1px solid var(--border);
+    }
+
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+    .tab {
+      background: #080e1c; border: 1px solid var(--border); color: var(--muted);
+      padding: 6px 11px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .tab.active { background: #0c2b4a; border-color: var(--accent); color: #e0f2fe; }
+
+    .lane-list { display: flex; flex-direction: column; gap: 8px; min-height: 52px; }
+    .lane-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: #080e1c; border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px;
+    }
+    .lane-rank {
+      font-size: 11px; font-weight: 700; color: var(--accent); width: 22px; text-align: center;
+    }
+    .lane-name { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .badge {
+      font-size: 10.5px; padding: 2px 6px; border-radius: 5px; font-weight: 600;
+      background: #1e293b; color: #cbd5e1; border: 1px solid #334155;
+    }
+    .badge.openrouter { color: #7dd3fc; border-color: #0369a1; }
+    .badge.ollama { color: #86efac; border-color: #15803d; }
+    .badge.github_models { color: #d8b4fe; border-color: #7e22ce; }
+    .badge.free { color: #4ade80; border-color: #166534; }
+    .badge.cap { color: #fde68a; border-color: #854d0e; }
+
+    .catalog-list {
+      max-height: 360px; overflow-y: auto; border: 1px solid var(--border);
+      border-radius: 10px; background: #080e1c; margin-top: 10px;
+    }
+    .catalog-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 11px; border-bottom: 1px solid #162038;
+    }
+    .catalog-row:last-child { border-bottom: none; }
+    .catalog-info { min-width: 0; flex: 1; }
+    .catalog-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .catalog-sub { font-size: 11px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+
+    .filter-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+    .chip {
+      font-size: 11.5px; padding: 4px 9px; border-radius: 999px; cursor: pointer;
+      border: 1px solid var(--border); background: #080e1c; color: var(--muted);
+    }
+    .chip.on { border-color: var(--accent); color: #e0f2fe; background: #0c2b4a; }
+
+    .log-box {
+      max-height: 240px; overflow-y: auto; background: #080e1c; border: 1px solid var(--border);
+      border-radius: 9px; padding: 10px; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+    }
+    .log-entry { padding: 3px 0; border-bottom: 1px dashed #162038; }
+    .log-ts { color: var(--muted); margin-right: 6px; }
+    .log-kind { color: var(--accent); margin-right: 6px; font-weight: 700; }
+    .note { font-size: 12px; color: var(--muted); margin-top: 6px; }
+    .toast {
+      position: fixed; bottom: 18px; right: 18px; z-index: 40;
+      padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 600;
+      background: #0c4a6e; border: 1px solid var(--accent); color: #f0f9ff;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="dot" id="liveDot"></div>
+      <h1>BLUEY LOQ HOST</h1>
+    </div>
+    <div class="header-meta">
+      <span class="pill" id="phonePill">0 phones connected</span>
+      <span class="pill ok" id="modePill">Auto Racer</span>
+      <span class="pill ok" id="freezePill">Input: Active</span>
+      <button class="danger sm" id="freezeBtn" onclick="toggleFreeze()">Freeze Input</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- LEFT COLUMN: PAIRING + API KEYS -->
+    <div class="stack">
+      <section class="card">
+        <h2>Phone Pairing QR <span class="badge" id="tlsBadge">WS</span></h2>
+        <div class="qr-wrap">
+          <img id="qrImg" src="/api/pairing/qr" alt="Pairing QR" />
+          <div class="url-box" id="pairUrlBox">Loading pairing URL...</div>
+          <div class="row" style="width: 100%;">
+            <button class="secondary sm grow" onclick="copyPairUrl()">Copy Pair URL</button>
+            <button class="secondary sm" onclick="toggleMaskUrl()" id="maskBtn">Show Token</button>
+          </div>
+        </div>
+        <p class="note">Scan from Bluey Moto Companion. Emergency stop anytime: <strong>Ctrl+Alt+S</strong>.</p>
+      </section>
+
+      <section class="card">
+        <h2>OpenRouter <span class="badge" id="orStatus">Checking</span></h2>
+        <label>OpenRouter API Key (saved in Windows Credential Manager)</label>
+        <div class="row">
+          <input type="password" id="orKeyInput" placeholder="sk-or-v1-..." class="grow" />
+          <button onclick="saveSecret('openrouter', 'orKeyInput')">Save</button>
+        </div>
+        <div class="row" style="margin-top: 8px;">
+          <button class="secondary sm grow" onclick="loadOpenRouterModels()">Load All OpenRouter Models</button>
+          <button class="danger sm" onclick="clearSecret('openrouter')">Remove Key</button>
+        </div>
+        <p class="note" id="orCatalogNote">Fetches the full OpenRouter catalog (vision, tools, reasoning, free & paid).</p>
+      </section>
+
+      <section class="card">
+        <h2>Ollama (Local) <span class="badge" id="ollamaStatus">Not Checked</span></h2>
+        <label>Ollama Server URL</label>
+        <div class="row">
+          <input type="text" id="ollamaUrlInput" placeholder="http://127.0.0.1:11434" class="grow" />
+          <button class="secondary" onclick="loadOllamaModels()">Test & Load</button>
+        </div>
+        <p class="note" id="ollamaNote">Runs 100% offline on your LOQ GPU.</p>
+      </section>
+
+      <section class="card">
+        <h2>GitHub Models / OpenAI-Compat <span class="badge" id="ghStatus">Checking</span></h2>
+        <label>Endpoint Base URL</label>
+        <input type="text" id="ghUrlInput" placeholder="https://models.github.ai/inference" />
+        <label>API Token / PAT (saved in Credential Manager)</label>
+        <div class="row">
+          <input type="password" id="ghKeyInput" placeholder="ghp_... or Foundry API key" class="grow" />
+          <button onclick="saveSecret('github_models', 'ghKeyInput')">Save</button>
+        </div>
+        <div class="row" style="margin-top: 8px;">
+          <button class="secondary sm grow" onclick="loadGithubModels()">Load Catalog</button>
+          <button class="danger sm" onclick="clearSecret('github_models')">Remove Key</button>
+        </div>
+        <p class="note" id="ghNote">GitHub Models retired July 30, 2026 — works with Azure AI Foundry or any OpenAI-compatible URL.</p>
+      </section>
+    </div>
+
+    <!-- RIGHT COLUMN: PARALLEL RACER + ALL MODELS PICKER + TEST CONSOLE -->
+    <div class="stack">
+      <section class="card">
+        <h2>Parallel Racer & Task Routing</h2>
+        <div class="row" style="margin-bottom: 12px;">
+          <div class="grow">
+            <label>Routing Strategy</label>
+            <select id="routingModeSelect" onchange="onRoutingControlChanged()">
+              <option value="auto">Auto Task Router + Parallel Racer (Token Efficient)</option>
+              <option value="manual">Manual Single Model + Backup Fallback</option>
+            </select>
+          </div>
+          <div style="width: 210px;">
+            <label>Parallel Race Width</label>
+            <select id="raceWidthSelect" onchange="onRoutingControlChanged()">
+              <option value="1">1 (Sequential Failover)</option>
+              <option value="2">2 (Race 2 Models in Parallel)</option>
+              <option value="3">3 (Race 3 Models in Parallel)</option>
+              <option value="4">4 (Race 4 Models in Parallel)</option>
+            </select>
+          </div>
+          <div style="align-self: flex-end;">
+            <button onclick="saveAllSettings()">Save Routing & URLs</button>
+          </div>
+        </div>
+
+        <div id="manualBox" style="display:none; margin-bottom:12px; padding:10px; background:#080e1c; border-radius:8px; border:1px solid var(--border);">
+          <div class="row">
+            <div style="width:160px;">
+              <label>Manual Provider</label>
+              <select id="manualProviderSelect">
+                <option value="openrouter">openrouter</option>
+                <option value="ollama">ollama</option>
+                <option value="github_models">github_models</option>
+              </select>
+            </div>
+            <div class="grow">
+              <label>Manual Model ID</label>
+              <input type="text" id="manualModelInput" placeholder="google/gemini-2.5-flash" />
+            </div>
+          </div>
+        </div>
+
+        <div class="tabs" id="laneTabs">
+          <div class="tab active" data-lane="vision" onclick="selectLane('vision')">Vision</div>
+          <div class="tab" data-lane="tool_calling" onclick="selectLane('tool_calling')">Tool Calling</div>
+          <div class="tab" data-lane="reasoning" onclick="selectLane('reasoning')">Reasoning</div>
+          <div class="tab" data-lane="simple" onclick="selectLane('simple')">Simple (Low Token)</div>
+          <div class="tab" data-lane="global_fallback" onclick="selectLane('global_fallback')">Global Backup</div>
+        </div>
+
+        <p class="note" id="laneDesc"></p>
+        <div class="lane-list" id="laneList"></div>
+
+        <div class="row" style="margin-top: 10px;">
+          <select id="customProvider" style="width: 150px;">
+            <option value="openrouter">openrouter</option>
+            <option value="ollama">ollama</option>
+            <option value="github_models">github_models</option>
+          </select>
+          <input type="text" id="customModelId" class="grow" placeholder="Or type any model ID directly and add to active lane..." />
+          <button class="secondary" onclick="addCustomModel()">Add to Lane</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>All Models Browser <span class="badge" id="catalogCountBadge">0 loaded</span></h2>
+        <div class="row">
+          <input type="text" id="modelSearch" class="grow" placeholder="Search all OpenRouter, Ollama & GitHub models (e.g. gemini, claude, qwen, llama, free)..." oninput="renderCatalog()" />
+          <select id="providerFilter" style="width: 165px;" onchange="renderCatalog()">
+            <option value="all">All Providers</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="ollama">Ollama (Local)</option>
+            <option value="github_models">GitHub / Foundry</option>
+          </select>
+        </div>
+        <div class="filter-chips">
+          <span class="chip" id="chipVision" onclick="toggleChip('vision')">Vision</span>
+          <span class="chip" id="chipTools" onclick="toggleChip('tools')">Tool Calling</span>
+          <span class="chip" id="chipReasoning" onclick="toggleChip('reasoning')">Reasoning</span>
+          <span class="chip" id="chipFree" onclick="toggleChip('free')">Free / Local</span>
+        </div>
+        <div class="catalog-list" id="catalogList">
+          <div class="catalog-row"><span class="note">Loading model catalogs...</span></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Live Pipeline Tester & Activity Feed</h2>
+        <div class="row">
+          <input type="text" id="testPromptInput" class="grow" placeholder="Test prompt (e.g. 'What is 2+2?' -> Simple, 'Click the search bar' -> Tool Calling, 'Look at my screen' -> Vision)" />
+          <select id="testLaneSelect" style="width: 150px;">
+            <option value="">Auto Classify</option>
+            <option value="vision">Force: Vision</option>
+            <option value="tool_calling">Force: Tool Calling</option>
+            <option value="reasoning">Force: Reasoning</option>
+            <option value="simple">Force: Simple</option>
+          </select>
+          <button id="testRunBtn" onclick="runTestPrompt()">Run Race</button>
+        </div>
+        <div id="testReplyBox" style="display:none; margin-top:10px; padding:10px; background:#080e1c; border:1px solid var(--border); border-radius:8px; font-size:13px; white-space:pre-wrap;"></div>
+        <label style="margin-top: 12px;">Real-Time Host Events</label>
+        <div class="log-box" id="activityLog"></div>
+      </section>
+    </div>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const LANE_DESCRIPTIONS = {
+      vision: "Used when an image is attached or screen inspection is requested. Top N models race in parallel; backups trigger on failure/out-of-tokens.",
+      tool_calling: "Used for desktop clicks, typing, UIA grounding, and hotkeys. Fast tool-calling models race in parallel.",
+      reasoning: "Used for debugging, analysis, math, and multi-step planning. Tools are omitted to save prompt tokens.",
+      simple: "Used for quick questions and short tasks. Uses cheap/fast models without tool schemas for maximum token efficiency.",
+      global_fallback: "Emergency backup models tried automatically if every model in the active lane fails or runs out of tokens."
+    };
+
+    let state = {
+      status: null,
+      settings: null,
+      activeLane: "vision",
+      maskToken: true,
+      catalogs: { openrouter: [], ollama: [], github_models: [] },
+      filters: { vision: false, tools: false, reasoning: false, free: false }
+    };
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 3200);
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, m => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[m]));
+    }
+
+    async function api(path, options = {}) {
+      const res = await fetch(path, {
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+        ...options
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function init() {
+      const data = await api("/api/status");
+      state.status = data.status;
+      state.settings = data.settings;
+      syncUiFromState();
+      renderEvents(data.status.recent_events || []);
+      connectDashboardWs();
+      loadOpenRouterModels(true);
+      loadOllamaModels(true);
+      loadGithubModels(true);
+    }
+
+    function syncUiFromState() {
+      const st = state.status;
+      const cfg = state.settings;
+      if (!st || !cfg) return;
+
+      document.getElementById("phonePill").textContent =
+        st.phones_connected === 1 ? "1 phone connected" : `${st.phones_connected} phones connected`;
+      document.getElementById("modePill").textContent =
+        cfg.routing_mode === "auto" ? `Auto Racer (x${cfg.race_width})` : `Manual: ${cfg.manual_provider}`;
+
+      const freezePill = document.getElementById("freezePill");
+      const freezeBtn = document.getElementById("freezeBtn");
+      if (st.frozen) {
+        freezePill.textContent = "Input: FROZEN";
+        freezePill.className = "pill danger";
+        freezeBtn.textContent = "Resume Input";
+      } else {
+        freezePill.textContent = "Input: Active";
+        freezePill.className = "pill ok";
+        freezeBtn.textContent = "Freeze Input";
+      }
+
+      document.getElementById("tlsBadge").textContent = st.tls_enabled ? "WSS" : "WS (LAN)";
+      renderPairUrl();
+
+      const creds = cfg.credentials || {};
+      const orStatus = document.getElementById("orStatus");
+      orStatus.textContent = creds.openrouter_configured ? "Key Active" : "No Key";
+      orStatus.className = creds.openrouter_configured ? "badge ollama" : "badge";
+
+      const ghStatus = document.getElementById("ghStatus");
+      ghStatus.textContent = creds.github_models_configured ? "Token Active" : "No Token";
+      ghStatus.className = creds.github_models_configured ? "badge ollama" : "badge";
+
+      document.getElementById("ollamaUrlInput").value = cfg.ollama_base_url || "";
+      document.getElementById("ghUrlInput").value = cfg.github_models_base_url || "";
+      document.getElementById("routingModeSelect").value = cfg.routing_mode;
+      document.getElementById("raceWidthSelect").value = String(cfg.race_width);
+      document.getElementById("manualProviderSelect").value = cfg.manual_provider;
+      document.getElementById("manualModelInput").value = cfg.manual_model;
+      document.getElementById("manualBox").style.display = cfg.routing_mode === "manual" ? "block" : "none";
+
+      renderLaneQueue();
+    }
+
+    function renderPairUrl() {
+      const url = state.status?.pairing_url || "";
+      const display = state.maskToken ? url.replace(/([?&]token=)[^&]+/, "$1••••••••••••") : url;
+      document.getElementById("pairUrlBox").textContent = display;
+      document.getElementById("maskBtn").textContent = state.maskToken ? "Show Token" : "Hide Token";
+    }
+
+    function toggleMaskUrl() {
+      state.maskToken = !state.maskToken;
+      renderPairUrl();
+    }
+
+    async function copyPairUrl() {
+      if (!state.status?.pairing_url) return;
+      await navigator.clipboard.writeText(state.status.pairing_url);
+      showToast("Pairing URL copied to clipboard.");
+    }
+
+    function onRoutingControlChanged() {
+      const mode = document.getElementById("routingModeSelect").value;
+      document.getElementById("manualBox").style.display = mode === "manual" ? "block" : "none";
+    }
+
+    function selectLane(lane) {
+      state.activeLane = lane;
+      document.querySelectorAll("#laneTabs .tab").forEach(el => {
+        el.classList.toggle("active", el.dataset.lane === lane);
+      });
+      renderLaneQueue();
+    }
+
+    function renderLaneQueue() {
+      const lane = state.activeLane;
+      document.getElementById("laneDesc").textContent = LANE_DESCRIPTIONS[lane] || "";
+      const list = (state.settings?.lanes?.[lane]) || [];
+      const container = document.getElementById("laneList");
+      if (!list.length) {
+        container.innerHTML = `<div class="lane-item"><span class="note">No models assigned to ${lane}. Add models from the browser below.</span></div>`;
+        return;
+      }
+      const raceWidth = Number(document.getElementById("raceWidthSelect").value || 2);
+      container.innerHTML = list.map((item, idx) => `
+        <div class="lane-item">
+          <span class="lane-rank">#${idx + 1}</span>
+          <span class="badge ${escapeHtml(item.provider)}">${escapeHtml(item.provider)}</span>
+          <span class="lane-name" title="${escapeHtml(item.model)}">${escapeHtml(item.model)}</span>
+          ${lane !== "global_fallback" && idx < raceWidth
+            ? `<span class="badge cap">Wave 1 Racer</span>`
+            : `<span class="badge">Backup</span>`}
+          <div class="row">
+            <button class="secondary sm" onclick="moveLaneItem(${idx}, -1)" ${idx === 0 ? "disabled" : ""}>↑</button>
+            <button class="secondary sm" onclick="moveLaneItem(${idx}, 1)" ${idx === list.length - 1 ? "disabled" : ""}>↓</button>
+            <button class="danger sm" onclick="removeLaneItem(${idx})">×</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function moveLaneItem(idx, delta) {
+      const list = state.settings.lanes[state.activeLane];
+      const next = idx + delta;
+      if (next < 0 || next >= list.length) return;
+      [list[idx], list[next]] = [list[next], list[idx]];
+      renderLaneQueue();
+    }
+
+    function removeLaneItem(idx) {
+      state.settings.lanes[state.activeLane].splice(idx, 1);
+      renderLaneQueue();
+    }
+
+    function addModelToActiveLane(provider, model) {
+      const list = state.settings.lanes[state.activeLane];
+      if (list.some(item => item.provider === provider && item.model === model)) {
+        showToast("Model is already in this lane.");
+        return;
+      }
+      list.push({ provider, model });
+      renderLaneQueue();
+      showToast(`Added ${model} to ${state.activeLane}. Click Save Routing to persist.`);
+    }
+
+    function addCustomModel() {
+      const provider = document.getElementById("customProvider").value;
+      const model = document.getElementById("customModelId").value.trim();
+      if (!model) return;
+      addModelToActiveLane(provider, model);
+      document.getElementById("customModelId").value = "";
+    }
+
+    async function saveAllSettings() {
+      const patch = {
+        routing_mode: document.getElementById("routingModeSelect").value,
+        race_width: Number(document.getElementById("raceWidthSelect").value),
+        manual_provider: document.getElementById("manualProviderSelect").value,
+        manual_model: document.getElementById("manualModelInput").value.trim(),
+        ollama_base_url: document.getElementById("ollamaUrlInput").value.trim(),
+        github_models_base_url: document.getElementById("ghUrlInput").value.trim(),
+        lanes: state.settings.lanes
+      };
+      try {
+        const res = await api("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
+        state.settings = res.settings;
+        state.status = res.status;
+        syncUiFromState();
+        showToast("Routing, racer settings, and URLs saved.");
+      } catch (err) {
+        showToast(`Save failed: ${err.message}`);
+      }
+    }
+
+    async function saveSecret(provider, inputId) {
+      const input = document.getElementById(inputId);
+      const apiKey = input.value.trim();
+      if (!apiKey) return showToast("Enter an API key first.");
+      try {
+        const res = await api("/api/secrets", {
+          method: "POST",
+          body: JSON.stringify({ provider, api_key: apiKey })
+        });
+        input.value = "";
+        state.settings = res.settings;
+        syncUiFromState();
+        showToast(`Saved ${provider} key securely.`);
+        if (provider === "openrouter") loadOpenRouterModels();
+        if (provider === "github_models") loadGithubModels();
+      } catch (err) {
+        showToast(`Key save failed: ${err.message}`);
+      }
+    }
+
+    async function clearSecret(provider) {
+      try {
+        const res = await api("/api/secrets", {
+          method: "DELETE",
+          body: JSON.stringify({ provider })
+        });
+        state.settings = res.settings;
+        syncUiFromState();
+        showToast(`Removed saved ${provider} key.`);
+      } catch (err) {
+        showToast(`Clear failed: ${err.message}`);
+      }
+    }
+
+    async function toggleFreeze() {
+      const next = !(state.status?.frozen);
+      const res = await api("/api/freeze", { method: "POST", body: JSON.stringify({ frozen: next }) });
+      state.status = res.status;
+      syncUiFromState();
+    }
+
+    async function loadOpenRouterModels(silent = false) {
+      document.getElementById("orCatalogNote").textContent = "Fetching full OpenRouter model catalog...";
+      try {
+        const res = await api("/api/models/openrouter");
+        state.catalogs.openrouter = res.models || [];
+        document.getElementById("orCatalogNote").textContent =
+          `Loaded ${res.count} OpenRouter models (all providers, free + paid).`;
+        renderCatalog();
+        if (!silent) showToast(`Loaded ${res.count} OpenRouter models.`);
+      } catch (err) {
+        document.getElementById("orCatalogNote").textContent = `OpenRouter catalog error: ${err.message}`;
+      }
+    }
+
+    async function loadOllamaModels(silent = false) {
+      const url = document.getElementById("ollamaUrlInput").value.trim();
+      try {
+        const res = await api(`/api/models/ollama?base_url=${encodeURIComponent(url)}`);
+        const badge = document.getElementById("ollamaStatus");
+        if (res.connected) {
+          badge.textContent = `${res.count} Installed`;
+          badge.className = "badge ollama";
+          state.catalogs.ollama = res.models || [];
+          document.getElementById("ollamaNote").textContent =
+            res.count ? `Connected to Ollama (${res.count} local models ready).` : "Connected, but no models pulled yet.";
+        } else {
+          badge.textContent = "Offline";
+          badge.className = "badge";
+          state.catalogs.ollama = [];
+          document.getElementById("ollamaNote").textContent = res.error || "Ollama not reachable.";
+        }
+        renderCatalog();
+        if (!silent) showToast(res.connected ? `Found ${res.count} Ollama models.` : "Ollama unreachable.");
+      } catch (err) {
+        document.getElementById("ollamaNote").textContent = err.message;
+      }
+    }
+
+    async function loadGithubModels(silent = false) {
+      const url = document.getElementById("ghUrlInput").value.trim();
+      try {
+        const res = await api(`/api/models/github?base_url=${encodeURIComponent(url)}`);
+        state.catalogs.github_models = res.models || [];
+        document.getElementById("ghNote").textContent =
+          res.count ? `Loaded ${res.count} models from endpoint.` : (res.note || "No models returned.");
+        renderCatalog();
+        if (!silent && res.count) showToast(`Loaded ${res.count} GitHub/Foundry models.`);
+      } catch (err) {
+        document.getElementById("ghNote").textContent = err.message;
+      }
+    }
+
+    function toggleChip(key) {
+      state.filters[key] = !state.filters[key];
+      const map = { vision: "chipVision", tools: "chipTools", reasoning: "chipReasoning", free: "chipFree" };
+      document.getElementById(map[key]).classList.toggle("on", state.filters[key]);
+      renderCatalog();
+    }
+
+    function renderCatalog() {
+      const q = document.getElementById("modelSearch").value.trim().toLowerCase();
+      const prov = document.getElementById("providerFilter").value;
+      const all = [
+        ...state.catalogs.openrouter,
+        ...state.catalogs.ollama,
+        ...state.catalogs.github_models
+      ];
+
+      const filtered = all.filter(m => {
+        if (prov !== "all" && m.provider !== prov) return false;
+        if (state.filters.vision && !m.supports_vision) return false;
+        if (state.filters.tools && !m.supports_tools) return false;
+        if (state.filters.reasoning && !m.supports_reasoning) return false;
+        if (state.filters.free && !m.is_free) return false;
+        if (q && !m.id.toLowerCase().includes(q) && !m.name.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      document.getElementById("catalogCountBadge").textContent = `${filtered.length} / ${all.length} models`;
+      const container = document.getElementById("catalogList");
+      if (!filtered.length) {
+        container.innerHTML = `<div class="catalog-row"><span class="note">No models match your search/filters.</span></div>`;
+        return;
+      }
+
+      const visible = filtered.slice(0, 150);
+      container.innerHTML = visible.map(m => `
+        <div class="catalog-row">
+          <div class="catalog-info">
+            <div class="catalog-title">${escapeHtml(m.name)} <span style="color:var(--muted);font-weight:400;">(${escapeHtml(m.id)})</span></div>
+            <div class="catalog-sub">
+              <span class="badge ${escapeHtml(m.provider)}">${escapeHtml(m.provider)}</span>
+              ${m.supports_vision ? `<span class="badge cap">Vision</span>` : ""}
+              ${m.supports_tools ? `<span class="badge cap">Tools</span>` : ""}
+              ${m.supports_reasoning ? `<span class="badge cap">Reasoning</span>` : ""}
+              ${m.is_free ? `<span class="badge free">Free</span>` : ""}
+              ${m.pricing_label && !m.is_free ? `<span>${escapeHtml(m.pricing_label)}</span>` : ""}
+              ${m.context_length ? `<span>${Math.round(m.context_length / 1000)}k ctx</span>` : ""}
+            </div>
+          </div>
+          <button class="secondary sm" onclick='addModelToActiveLane(${JSON.stringify(m.provider)}, ${JSON.stringify(m.id)})'>+ ${escapeHtml(state.activeLane)}</button>
+        </div>
+      `).join("") + (filtered.length > 150
+        ? `<div class="catalog-row"><span class="note">Showing first 150 of ${filtered.length} matches. Refine search to narrow down.</span></div>`
+        : "");
+    }
+
+    async function runTestPrompt() {
+      const prompt = document.getElementById("testPromptInput").value.trim();
+      const lane = document.getElementById("testLaneSelect").value || null;
+      if (!prompt) return;
+      const btn = document.getElementById("testRunBtn");
+      const box = document.getElementById("testReplyBox");
+      btn.disabled = true;
+      box.style.display = "block";
+      box.textContent = "Racing models...";
+      try {
+        const res = await api("/api/agent/test", {
+          method: "POST",
+          body: JSON.stringify({ prompt, lane })
+        });
+        if (res.status === "error") {
+          box.textContent = `Error: ${res.error}`;
+        } else {
+          const header = `[Lane: ${res.lane || "auto"} | Winner: ${res.provider}/${res.model} | ${res.latency_ms} ms | Tool calls: ${res.tool_calls}]\n\n`;
+          box.textContent = header + (res.reply || JSON.stringify(res, null, 2));
+        }
+      } catch (err) {
+        box.textContent = `Request failed: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function renderEvents(entries) {
+      const el = document.getElementById("activityLog");
+      el.innerHTML = entries.map(formatEventHtml).join("");
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function appendEvent(entry) {
+      const el = document.getElementById("activityLog");
+      el.insertAdjacentHTML("beforeend", formatEventHtml(entry));
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function formatEventHtml(e) {
+      return `<div class="log-entry"><span class="log-ts">${escapeHtml(e.ts || "")}</span><span class="log-kind">[${escapeHtml(e.kind || "info")}]</span>${escapeHtml(e.message || "")}</div>`;
+    }
+
+    function connectDashboardWs() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/ws/dashboard`);
+      ws.onmessage = ev => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "status") {
+          state.status = msg.status;
+          syncUiFromState();
+        } else if (msg.type === "activity") {
+          appendEvent(msg.entry);
+        }
+      };
+      ws.onclose = () => setTimeout(connectDashboardWs, 2500);
+    }
+
+    init().catch(err => showToast(`Init error: ${err.message}`));
+  </script>
+</body>
+</html>

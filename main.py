@@ -1,93 +1,120 @@
-import asyncio
+import logging
 import sys
 import threading
+import webbrowser
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (
-    QApplication,
-    QHBoxLayout,
-    QLabel,
-    QMainWindow,
-    QPushButton,
-    QVBoxLayout,
-    QWidget,
+import uvicorn
+from pynput import keyboard
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+from config import CONFIG
+from overlay import GhostPointerOverlay
+from screen_and_input import HostSafetyState
+from server import BlueyHostRuntime, create_app
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 
-from config import CONFIG, get_lan_ipv4
-from overlay import GhostPointerOverlay
-from ws_server import BlueyHostServer
+
+def _create_tray_icon() -> QIcon:
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setBrush(QColor("#0F172A"))
+    painter.setPen(QColor("#38BDF8"))
+    painter.drawEllipse(4, 4, 56, 56)
+    painter.setBrush(QColor("#38BDF8"))
+    painter.drawEllipse(20, 20, 24, 24)
+    painter.end()
+    return QIcon(pixmap)
 
 
-class ControlPanel(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Bluey LOQ Host")
-        self.setMinimumWidth(520)
-
-        lan_url = f"ws://{get_lan_ipv4()}:{CONFIG.port}?token={CONFIG.auth_token}"
-        usb_url = f"ws://127.0.0.1:{CONFIG.port}?token={CONFIG.auth_token}"
-        adb_command = f"adb reverse tcp:{CONFIG.port} tcp:{CONFIG.port}"
-
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.addWidget(QLabel("Host server status and QR code are printed in the terminal."))
-        layout.addWidget(QLabel("Connect your companion using one of these URLs:"))
-        layout.addWidget(self._copy_row("LAN", lan_url))
-        layout.addWidget(self._copy_row("USB URL", usb_url))
-        layout.addWidget(self._copy_row("ADB command", adb_command))
-
-        self.copy_status = QLabel("")
-        layout.addWidget(self.copy_status)
-        self.setCentralWidget(content)
-
-    def _copy_row(self, label: str, text: str) -> QWidget:
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(QLabel(label))
-
-        value = QLabel(text)
-        value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(value, 1)
-
-        button = QPushButton("Copy")
-        button.clicked.connect(lambda: self._copy_text(text))
-        layout.addWidget(button)
-        return row
-
-    def _copy_text(self, text: str):
-        QApplication.clipboard().setText(text)
-        self.copy_status.setText("Copied to clipboard.")
-
-    def closeEvent(self, event):
-        QApplication.quit()
-        super().closeEvent(event)
-
-
-def start_ws_thread(server: BlueyHostServer):
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        loop.run_until_complete(server.run_async())
-    except RuntimeError:
-        pass
-
-
-def main():
+def main() -> None:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
-    overlay = GhostPointerOverlay()
+    safety_state = HostSafetyState()
+    overlay = GhostPointerOverlay(safety_state=safety_state)
     overlay.show()
 
-    window = ControlPanel()
-    window.show()
+    runtime = BlueyHostRuntime(overlay=overlay, safety_state=safety_state)
+    fastapi_app = create_app(runtime)
 
-    server = BlueyHostServer(overlay=overlay)
-    ws_thread = threading.Thread(target=start_ws_thread, args=(server,), daemon=True)
-    ws_thread.start()
+    ssl_kwargs: dict[str, str] = {}
+    if CONFIG.tls_certfile and CONFIG.tls_keyfile:
+        ssl_kwargs["ssl_certfile"] = CONFIG.tls_certfile
+        ssl_kwargs["ssl_keyfile"] = CONFIG.tls_keyfile
 
-    sys.exit(app.exec())
+    uv_config = uvicorn.Config(
+        fastapi_app,
+        host=CONFIG.bind_host,
+        port=CONFIG.port,
+        log_level="info",
+        **ssl_kwargs,
+    )
+    uv_server = uvicorn.Server(uv_config)
+    uv_server.install_signal_handlers = lambda: None  # Managed by main thread
+
+    server_thread = threading.Thread(target=uv_server.run, daemon=True)
+    server_thread.start()
+
+    scheme = "https" if ssl_kwargs else "http"
+    dashboard_url = f"{scheme}://127.0.0.1:{CONFIG.port}/"
+    print(f"[BLUEY] Web Dashboard: {dashboard_url}", flush=True)
+    print(f"[BLUEY] Phone Pairing URL: {runtime.pairing_url()}", flush=True)
+    print("[BLUEY] Press Ctrl+Alt+S anytime to freeze desktop input.", flush=True)
+
+    # Lightweight system tray icon (replaces the old PySide6 settings window)
+    tray = QSystemTrayIcon(_create_tray_icon(), app)
+    tray.setToolTip("Bluey LOQ Host")
+    menu = QMenu()
+
+    open_action = QAction("Open Web Dashboard", menu)
+    open_action.triggered.connect(lambda: webbrowser.open(dashboard_url))
+    menu.addAction(open_action)
+
+    freeze_action = QAction("Toggle Freeze Input", menu)
+    freeze_action.triggered.connect(
+        lambda: runtime.set_frozen_threadsafe(not safety_state.frozen, source="tray")
+    )
+    menu.addAction(freeze_action)
+
+    menu.addSeparator()
+    quit_action = QAction("Quit Bluey Host", menu)
+    quit_action.triggered.connect(app.quit)
+    menu.addAction(quit_action)
+
+    tray.setContextMenu(menu)
+    tray.activated.connect(
+        lambda reason: webbrowser.open(dashboard_url)
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick
+        else None
+    )
+    tray.show()
+
+    if CONFIG.open_browser:
+        QTimer.singleShot(900, lambda: webbrowser.open(dashboard_url))
+
+    def emergency_freeze() -> None:
+        runtime.set_frozen_threadsafe(True, source="hotkey")
+        print("[SAFETY] Host frozen via Ctrl+Alt+S.", flush=True)
+
+    hotkey_listener = keyboard.GlobalHotKeys({"<ctrl>+<alt>+s": emergency_freeze})
+    hotkey_listener.start()
+
+    try:
+        exit_code = app.exec()
+    finally:
+        hotkey_listener.stop()
+        uv_server.should_exit = True
+        server_thread.join(timeout=3.0)
+        tray.hide()
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
