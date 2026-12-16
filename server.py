@@ -13,6 +13,7 @@ import httpx
 import qrcode
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from agent_runner import AgentRunner
@@ -36,6 +37,7 @@ from screen_and_input import (
 )
 
 WEB_INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
+WEB_DIST_PATH = Path(__file__).resolve().parent / "web" / "dist"
 PENDING_ACTION_TTL_SECONDS = 60.0
 LOCALHOST_CLIENTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
@@ -126,6 +128,11 @@ class BlueyHostRuntime:
         self.recent_events: list[dict[str, Any]] = []
         self._agent_lock = asyncio.Lock()
         self.supervisor_state = SupervisedSessionState()
+        self.agent_status: dict[str, Any] = {
+            "working": False,
+            "label": "Ready",
+            "started_at": None,
+        }
 
     def pairing_url(self) -> str:
         scheme = "wss" if (CONFIG.tls_certfile and CONFIG.tls_keyfile) else "ws"
@@ -146,6 +153,7 @@ class BlueyHostRuntime:
             "manual_provider": snap["manual_provider"],
             "manual_model": snap["manual_model"],
             "recent_events": self.recent_events[-25:],
+            "agent_status": dict(self.agent_status),
         }
 
     def record_event(self, kind: str, message: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -294,6 +302,14 @@ class BlueyHostRuntime:
         async with self._agent_lock:
             self.cursor.set_active_goal(prompt)
             self.cursor.set_working(True, "Bluey: Thinking…")
+            self.agent_status = {
+                "working": True,
+                "label": "Preparing request",
+                "started_at": time.time(),
+            }
+            await self.broadcast_dashboard(
+                {"type": "agent_status", **self.agent_status}
+            )
 
             try:
                 async def on_progress(update: dict[str, Any]) -> None:
@@ -303,6 +319,18 @@ class BlueyHostRuntime:
                         except Exception:
                             pass
                     stage = update.get("stage", "")
+                    status_labels = {
+                        "routed": f"Routing to {update.get('lane', 'model')} models",
+                        "model_race": f"Comparing {update.get('lane', 'model')} models",
+                        "model_fallback": "Switching to a backup model",
+                        "tool_call": f"Using {update.get('tool', 'desktop')} tool",
+                        "supervisor": str(update.get("message") or "Planning next step"),
+                    }
+                    if stage in status_labels:
+                        self.agent_status["label"] = status_labels[stage]
+                        await self.broadcast_dashboard(
+                            {"type": "agent_status", **self.agent_status}
+                        )
                     if stage == "routed":
                         await self.push_dashboard_event(
                             "route",
@@ -486,6 +514,14 @@ class BlueyHostRuntime:
                 return payload
             finally:
                 self.cursor.set_working(False)
+                self.agent_status = {
+                    "working": False,
+                    "label": "Ready",
+                    "started_at": None,
+                }
+                await self.broadcast_dashboard(
+                    {"type": "agent_status", **self.agent_status}
+                )
 
     async def handle_phone_command(self, ws: WebSocket, msg: dict[str, Any]) -> None:
         cmd = msg.get("cmd")
@@ -627,10 +663,18 @@ def create_app(runtime: BlueyHostRuntime) -> FastAPI:
             await runtime.shutdown()
 
     app = FastAPI(title="Bluey LOQ Host", lifespan=lifespan)
+    if (WEB_DIST_PATH / "assets").is_dir():
+        app.mount(
+            "/assets",
+            StaticFiles(directory=str(WEB_DIST_PATH / "assets")),
+            name="web-assets",
+        )
 
     @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_localhost)])
     async def index() -> HTMLResponse:
-        return HTMLResponse(WEB_INDEX_PATH.read_text(encoding="utf-8"))
+        built_index = WEB_DIST_PATH / "index.html"
+        index_path = built_index if built_index.is_file() else WEB_INDEX_PATH
+        return HTMLResponse(index_path.read_text(encoding="utf-8"))
 
     @app.get("/api/status", dependencies=[Depends(require_localhost)])
     async def api_status() -> dict[str, Any]:
@@ -758,6 +802,9 @@ def create_app(runtime: BlueyHostRuntime) -> FastAPI:
         try:
             await websocket.send_text(
                 json.dumps({"type": "status", "status": runtime.public_status()})
+            )
+            await websocket.send_text(
+                json.dumps({"type": "agent_status", **runtime.agent_status})
             )
             while True:
                 await websocket.receive_text()

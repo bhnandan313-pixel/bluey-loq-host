@@ -204,6 +204,7 @@
       <span class="pill ok" id="modePill">Auto Racer</span>
       <span class="pill ok" id="freezePill">Input: Active</span>
       <button class="danger sm" id="freezeBtn" onclick="toggleFreeze()">Freeze Input</button>
+      <div id="bluey-status-root"><span class="pill">Bluey ready</span></div>
     </div>
   </header>
 
@@ -420,6 +421,7 @@
       state.status = data.status;
       state.settings = data.settings;
       syncUiFromState();
+      dispatchAgentStatus(data.status.agent_status || { working: false, label: "Ready" });
       renderEvents(data.status.recent_events || []);
       connectDashboardWs();
       loadOpenRouterModels(true);
@@ -784,12 +786,20 @@
           syncUiFromState();
         } else if (msg.type === "activity") {
           appendEvent(msg.entry);
+        } else if (msg.type === "agent_status") {
+          dispatchAgentStatus(msg);
         }
       };
       ws.onclose = () => setTimeout(connectDashboardWs, 2500);
     }
 
+    function dispatchAgentStatus(status) {
+      window.blueyAgentStatus = status;
+      window.dispatchEvent(new CustomEvent("bluey-agent-status", { detail: status }));
+    }
+
     init().catch(err => showToast(`Init error: ${err.message}`));
   </script>
+  <script type="module" src="/src/status-pill.tsx"></script>
 </body>
 </html>

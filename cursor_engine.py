@@ -262,10 +262,13 @@ class SmoothCursorEngine:
             allow_close=allow_close,
         )
 
+        if self.overlay is not None and hasattr(self.overlay, "set_hover_locked"):
+            self.overlay.set_hover_locked(True)
+
         await asyncio.sleep(self.cfg.hover_settle_s)
 
         if self.overlay is not None and hasattr(self.overlay, "pulse_click"):
-            self.overlay.pulse_click()
+            self.overlay.pulse_click(button=button, clicks=clicks)
 
         down_flag = MOUSEEVENTF_RIGHTDOWN if button == "right" else MOUSEEVENTF_LEFTDOWN
         up_flag = MOUSEEVENTF_RIGHTUP if button == "right" else MOUSEEVENTF_LEFTUP
@@ -283,6 +286,8 @@ class SmoothCursorEngine:
     async def smooth_scroll(self, clicks: int) -> dict:
         steps = max(1, min(12, abs(int(clicks))))
         direction = 1 if clicks >= 0 else -1
+        if self.overlay is not None and hasattr(self.overlay, "pulse_scroll"):
+            self.overlay.pulse_scroll(direction)
         for _ in range(steps):
             user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, 120 * direction, 0)
             await asyncio.sleep(0.025)

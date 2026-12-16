@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 .env
 bluey_settings.json
+web/node_modules/
+web/dist/
