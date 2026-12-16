@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import urllib.request
@@ -41,7 +42,7 @@ def augment_system_prompt(base_prompt: str = "") -> str:
     return f"{clean}\n\n{BLUEY_DESKTOP_SYSTEM_PROMPT}".strip()
 
 
-def is_ollama_alive(base_url: str = "http://127.0.0.1:11434", timeout_s: float = 0.25) -> bool:
+def _probe_ollama(base_url: str, timeout_s: float) -> bool:
     try:
         with urllib.request.urlopen(f"{base_url.rstrip('/')}/api/tags", timeout=timeout_s) as resp:
             return resp.status == 200
@@ -49,9 +50,15 @@ def is_ollama_alive(base_url: str = "http://127.0.0.1:11434", timeout_s: float =
         return False
 
 
-def build_default_lane_models() -> Dict[str, List[Tuple[str, str]]]:
+async def is_ollama_alive(
+    base_url: str = "http://127.0.0.1:11434", timeout_s: float = 0.25
+) -> bool:
+    return await asyncio.to_thread(_probe_ollama, base_url, timeout_s)
+
+
+async def build_default_lane_models() -> Dict[str, List[Tuple[str, str]]]:
     """Working 2026 model queues without deprecated 404 endpoints."""
-    ollama_up = is_ollama_alive()
+    ollama_up = await is_ollama_alive()
     local_vision = [("ollama", "qwen3-vl:8b")] if ollama_up else []
     local_tools = [("ollama", "qwen3.5:9b")] if ollama_up else []
 

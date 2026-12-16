@@ -3,11 +3,13 @@ from contextlib import asynccontextmanager
 import hmac
 import io
 import json
+import logging
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+import os
 
 import httpx
 import qrcode
@@ -21,6 +23,7 @@ from config import CONFIG, SETTINGS, get_lan_ipv4
 from cursor_engine import SmoothCursorEngine
 from providers import (
     GitHubModelsProvider,
+    NvidiaNimProvider,
     OllamaProvider,
     OpenRouterProvider,
     ProviderError,
@@ -40,6 +43,52 @@ WEB_INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
 WEB_DIST_PATH = Path(__file__).resolve().parent / "web" / "dist"
 PENDING_ACTION_TTL_SECONDS = 60.0
 LOCALHOST_CLIENTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+logger = logging.getLogger("bluey.host")
+
+
+class LockedWebSocket:
+    """Serializes ASGI sends from command handlers and background broadcasters."""
+
+    def __init__(self, websocket: WebSocket) -> None:
+        self._ws = websocket
+        self._send_lock = asyncio.Lock()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ws, name)
+
+    def __hash__(self) -> int:
+        return hash(self._ws)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, LockedWebSocket):
+            return self._ws == other._ws
+        return self._ws == other
+
+    async def send_json(self, data: Any, mode: str = "text") -> None:
+        async with self._send_lock:
+            await self._ws.send_json(data, mode=mode)
+
+    async def send_text(self, data: str) -> None:
+        async with self._send_lock:
+            await self._ws.send_text(data)
+
+    async def send_bytes(self, data: bytes) -> None:
+        async with self._send_lock:
+            await self._ws.send_bytes(data)
+
+
+def _extract_command_text(data: dict[str, Any]) -> str:
+    payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+    raw = (
+        data.get("text")
+        or data.get("command")
+        or data.get("prompt")
+        or payload.get("text")
+        or payload.get("command")
+        or payload.get("prompt")
+        or ""
+    )
+    return str(raw).strip()
 
 
 @dataclass
@@ -57,6 +106,12 @@ class SecretPayload(BaseModel):
 
 class ClearSecretPayload(BaseModel):
     provider: str
+
+
+class ProviderSettingsPayload(BaseModel):
+    nvidia_api_key: str = ""
+    openrouter_api_key: str = ""
+    primary_provider: str
 
 
 class FreezePayload(BaseModel):
@@ -94,11 +149,13 @@ class BlueyHostRuntime:
         self.http_client = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16)
         )
+        self.nvidia = NvidiaNimProvider(self.http_client)
         self.openrouter = OpenRouterProvider(self.http_client, CONFIG.openrouter_base_url)
         self.ollama = OllamaProvider(self.http_client)
         self.github_models = GitHubModelsProvider(self.http_client)
         self.racer = ModelRacer(
             settings=SETTINGS,
+            nvidia=self.nvidia,
             openrouter=self.openrouter,
             ollama=self.ollama,
             github_models=self.github_models,
@@ -120,8 +177,8 @@ class BlueyHostRuntime:
         )
         self.mouse_tracker = MouseStreamTracker(CONFIG.mouse_fps)
 
-        self.phone_clients: set[WebSocket] = set()
-        self.dashboard_clients: set[WebSocket] = set()
+        self.phone_clients: set[LockedWebSocket] = set()
+        self.dashboard_clients: set[LockedWebSocket] = set()
         self.pending_approvals: dict[str, PendingApproval] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.cursor_telemetry_task: asyncio.Task[None] | None = None
@@ -172,11 +229,12 @@ class BlueyHostRuntime:
         if not self.phone_clients:
             return
         text = json.dumps(payload)
-        dead: list[WebSocket] = []
+        dead: list[LockedWebSocket] = []
         for ws in list(self.phone_clients):
             try:
                 await ws.send_text(text)
             except Exception:
+                logger.exception("Phone WebSocket broadcast failed; removing closed connection.")
                 dead.append(ws)
         for ws in dead:
             self.phone_clients.discard(ws)
@@ -185,11 +243,12 @@ class BlueyHostRuntime:
         if not self.dashboard_clients:
             return
         text = json.dumps(payload)
-        dead: list[WebSocket] = []
+        dead: list[LockedWebSocket] = []
         for ws in list(self.dashboard_clients):
             try:
                 await ws.send_text(text)
             except Exception:
+                logger.exception("Dashboard WebSocket broadcast failed; removing closed connection.")
                 dead.append(ws)
         for ws in dead:
             self.dashboard_clients.discard(ws)
@@ -427,7 +486,7 @@ class BlueyHostRuntime:
                             broadcast_progress=supervisor_progress,
                             max_supervision_rounds=5,
                             api_key=SETTINGS.get_secret("openrouter"),
-                            base_url=CONFIG.openrouter_base_url,
+                            nvidia_api_key=SETTINGS.get_secret("nvidia"),
                         )
 
                         if supervisor_pending:
@@ -724,6 +783,30 @@ def create_app(runtime: BlueyHostRuntime) -> FastAPI:
         )
         return {"settings": updated, "status": runtime.public_status()}
 
+    @app.put("/api/provider-settings", dependencies=[Depends(require_localhost)])
+    async def api_save_provider_settings(
+        payload: ProviderSettingsPayload,
+    ) -> dict[str, Any]:
+        try:
+            updated = SETTINGS.save_provider_settings(
+                nvidia_api_key=payload.nvidia_api_key,
+                openrouter_api_key=payload.openrouter_api_key,
+                primary_provider=payload.primary_provider,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            logger.error("Could not persist provider settings to .env: %s", exc)
+            raise HTTPException(
+                status_code=500,
+                detail="Could not persist provider settings to .env.",
+            ) from exc
+
+        await runtime.push_dashboard_event(
+            "security", "Saved API provider settings to the local environment file."
+        )
+        return {"settings": updated}
+
     @app.post("/api/secrets", dependencies=[Depends(require_localhost)])
     async def api_save_secret(payload: SecretPayload) -> dict[str, Any]:
         try:
@@ -759,6 +842,11 @@ def create_app(runtime: BlueyHostRuntime) -> FastAPI:
             models = await runtime.openrouter.list_models(SETTINGS.get_secret("openrouter"))
         except ProviderError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"count": len(models), "models": [m.to_dict() for m in models]}
+
+    @app.get("/api/models/nvidia", dependencies=[Depends(require_localhost)])
+    async def api_nvidia_models() -> dict[str, Any]:
+        models = await runtime.nvidia.list_models()
         return {"count": len(models), "models": [m.to_dict() for m in models]}
 
     @app.get("/api/models/ollama", dependencies=[Depends(require_localhost)])
@@ -798,79 +886,175 @@ def create_app(runtime: BlueyHostRuntime) -> FastAPI:
             await websocket.close(code=4003)
             return
         await websocket.accept()
-        runtime.dashboard_clients.add(websocket)
+        ws = LockedWebSocket(websocket)
+        runtime.dashboard_clients.add(ws)
         try:
-            await websocket.send_text(
+            await ws.send_text(
                 json.dumps({"type": "status", "status": runtime.public_status()})
             )
-            await websocket.send_text(
+            await ws.send_text(
                 json.dumps({"type": "agent_status", **runtime.agent_status})
             )
             while True:
-                await websocket.receive_text()
-        except WebSocketDisconnect:
-            pass
+                await ws.receive_text()
+        except WebSocketDisconnect as exc:
+            logger.info(
+                "Dashboard WebSocket disconnected: client=%s code=%s reason=%r",
+                client_host,
+                exc.code,
+                getattr(exc, "reason", ""),
+            )
         finally:
-            runtime.dashboard_clients.discard(websocket)
+            runtime.dashboard_clients.discard(ws)
 
     async def _phone_ws_handler(websocket: WebSocket) -> None:
+        client_host = websocket.client.host if websocket.client else "unknown"
         token = websocket.query_params.get("token", "")
         if not token or not hmac.compare_digest(token, CONFIG.auth_token):
+            logger.warning(
+                "Phone WebSocket pairing rejected: client=%s code=4001 reason=invalid pairing token",
+                client_host,
+            )
             await websocket.close(code=4001)
             return
 
-        await websocket.accept()
-        runtime.phone_clients.add(websocket)
-        snap = SETTINGS.snapshot()
-        await websocket.send_text(
-            json.dumps({"type": "freeze_status", "frozen": runtime.safety_state.frozen})
-        )
-        await websocket.send_text(
-            json.dumps(
-                {
-                    "type": "provider_status",
-                    "status": "ok",
-                    "provider": "auto"
-                    if snap["routing_mode"] == "auto"
-                    else snap["manual_provider"],
-                    "model": f"racer (x{snap['race_width']})"
-                    if snap["routing_mode"] == "auto"
-                    else snap["manual_model"],
-                }
-            )
-        )
-        await runtime.broadcast_dashboard(
-            {"type": "status", "status": runtime.public_status()}
-        )
-        await runtime.push_dashboard_event(
-            "phone",
-            f"Phone connected ({websocket.client.host if websocket.client else 'LAN'}).",
-        )
-
+        accepted = False
+        ws: LockedWebSocket | None = None
         try:
-            while True:
-                raw = await websocket.receive_text()
-                try:
-                    msg = json.loads(raw)
-                except json.JSONDecodeError:
-                    await websocket.send_text(
-                        json.dumps({"type": "error", "error": "Malformed JSON payload."})
-                    )
-                    continue
-                if not isinstance(msg, dict):
-                    await websocket.send_text(
-                        json.dumps({"type": "error", "error": "Payload must be a JSON object."})
-                    )
-                    continue
-                await runtime.handle_phone_command(websocket, msg)
-        except WebSocketDisconnect:
-            pass
-        finally:
-            runtime.phone_clients.discard(websocket)
+            await websocket.accept()
+            accepted = True
+            ws = LockedWebSocket(websocket)
+            runtime.phone_clients.add(ws)
+            logger.info("Phone WebSocket accepted: client=%s", client_host)
+
+            snap = SETTINGS.snapshot()
+            await ws.send_text(
+                json.dumps({"type": "freeze_status", "frozen": runtime.safety_state.frozen})
+            )
+            await ws.send_text(
+                json.dumps(
+                    {
+                        "type": "provider_status",
+                        "status": "ok",
+                        "provider": "auto"
+                        if snap["routing_mode"] == "auto"
+                        else snap["manual_provider"],
+                        "model": f"racer (x{snap['race_width']})"
+                        if snap["routing_mode"] == "auto"
+                        else snap["manual_model"],
+                    }
+                )
+            )
             await runtime.broadcast_dashboard(
                 {"type": "status", "status": runtime.public_status()}
             )
-            await runtime.push_dashboard_event("phone", "Phone disconnected.")
+            await runtime.push_dashboard_event(
+                "phone",
+                f"Phone connected ({client_host}).",
+            )
+            logger.info("Phone WebSocket handshake complete: client=%s", client_host)
+
+            while True:
+                raw = await ws.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    await ws.send_json(
+                        {
+                            "type": "error",
+                            "error": "Malformed JSON payload.",
+                            "message": "Invalid JSON payload.",
+                            "recoverable": True,
+                        }
+                    )
+                    continue
+                if not isinstance(msg, dict):
+                    await ws.send_json(
+                        {
+                            "type": "error",
+                            "error": "Payload must be a JSON object.",
+                            "message": "Payload must be a JSON object.",
+                            "recoverable": True,
+                        }
+                    )
+                    continue
+
+                msg_type = str(msg.get("type", "command")).lower()
+                if msg_type in ("ping", "heartbeat"):
+                    await ws.send_json(
+                        {"type": "pong", "ts": time.time()}
+                    )
+                    continue
+                if msg_type in ("command", "phone_command", "chat", "prompt"):
+                    command_text = _extract_command_text(msg)
+                    if not command_text and not msg.get("cmd"):
+                        await ws.send_json(
+                            {
+                                "type": "error",
+                                "error": "Empty command received.",
+                                "message": "Empty command received.",
+                                "recoverable": True,
+                            }
+                        )
+                        continue
+                    if not msg.get("cmd"):
+                        msg["cmd"] = "agent_turn"
+                        msg["prompt"] = command_text
+                    elif command_text:
+                        msg["text"] = command_text
+
+                try:
+                    await runtime.handle_phone_command(ws, msg)
+                except Exception:
+                    logger.exception(
+                        "Phone command failed: client=%s cmd=%r",
+                        client_host,
+                        msg.get("cmd", msg_type),
+                    )
+                    await ws.send_json(
+                        {
+                            "type": "error",
+                            "error": "Host command failed.",
+                            "message": "Host command failed unexpectedly.",
+                            "recoverable": True,
+                        }
+                    )
+        except WebSocketDisconnect as exc:
+            logger.info(
+                "Phone WebSocket disconnected: client=%s code=%s reason=%r",
+                client_host,
+                exc.code,
+                getattr(exc, "reason", ""),
+            )
+        except Exception:
+            logger.exception("Phone WebSocket failed: client=%s", client_host)
+            if accepted and ws is not None:
+                try:
+                    await ws.send_json(
+                        {
+                            "type": "error",
+                            "error": "Internal host error during WebSocket handling.",
+                            "message": "Internal host error during WebSocket handling.",
+                            "recoverable": True,
+                        }
+                    )
+                except Exception:
+                    logger.exception("Could not send phone WebSocket error frame: client=%s", client_host)
+                try:
+                    await websocket.close(code=1011, reason="Internal host error")
+                except Exception:
+                    logger.exception("Could not close failed phone WebSocket: client=%s", client_host)
+        finally:
+            if ws is not None:
+                runtime.phone_clients.discard(ws)
+            if accepted:
+                try:
+                    await runtime.broadcast_dashboard(
+                        {"type": "status", "status": runtime.public_status()}
+                    )
+                    await runtime.push_dashboard_event("phone", "Phone disconnected.")
+                except Exception:
+                    logger.exception("Phone WebSocket cleanup failed: client=%s", client_host)
 
     # Expose phone WebSocket on both /ws and / for full compatibility
     app.add_api_websocket_route("/ws", _phone_ws_handler)

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import secrets
 import socket
 import threading
@@ -12,18 +13,140 @@ from dotenv import load_dotenv
 import keyring
 from keyring.errors import KeyringError, PasswordDeleteError
 
-load_dotenv()
-
 PROJECT_ROOT = Path(__file__).resolve().parent
+ENV_FILE = PROJECT_ROOT / ".env"
+load_dotenv(ENV_FILE)
+
 SETTINGS_FILE = PROJECT_ROOT / "bluey_settings.json"
 
 KEYRING_SERVICE = "BlueyLoqHost"
+KEYRING_NVIDIA_KEY = "nvidia-api-key"
 KEYRING_OPENROUTER_KEY = "openrouter-api-key"
 KEYRING_GITHUB_KEY = "github-models-api-key"
+LANE_DEFAULTS_VERSION = 1
+_ENV_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 
-PROVIDER_NAMES = ("openrouter", "ollama", "github_models")
+PROVIDER_NAMES = ("nvidia", "openrouter", "ollama", "github_models")
 TASK_LANES = ("vision", "tool_calling", "reasoning", "simple")
 ALL_QUEUES = (*TASK_LANES, "global_fallback")
+PRIMARY_PROVIDER = os.getenv("PRIMARY_PROVIDER", "nvidia").strip().lower()
+if PRIMARY_PROVIDER not in ("nvidia", "openrouter"):
+    print(
+        f"[CONFIG] Unsupported PRIMARY_PROVIDER={PRIMARY_PROVIDER!r}; using nvidia.",
+        flush=True,
+    )
+    PRIMARY_PROVIDER = "nvidia"
+
+_NVIDIA_VISION_MODELS = (
+    "nvidia/nemotron-nano-12b-v2-vl",
+    "meta/llama-3.2-90b-vision-instruct",
+    "meta/llama-3.2-11b-vision-instruct",
+)
+_OPENROUTER_VISION_MODELS = (
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+)
+_NVIDIA_TEXT_MODELS = (
+    "nvidia/llama-3.3-nemotron-super-49b-v1",
+    "meta/llama-3.3-70b-instruct",
+    "qwen/qwen2.5-72b-instruct",
+)
+_OPENROUTER_TEXT_MODELS = (
+    "nvidia/nemotron-3-ultra:free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "openai/gpt-4.1-mini",
+)
+
+
+def _ordered_api_targets(
+    nvidia_models: tuple[str, ...], openrouter_models: tuple[str, ...]
+) -> list[dict[str, str]]:
+    if PRIMARY_PROVIDER == "openrouter":
+        providers = (
+            ("openrouter", openrouter_models),
+            ("nvidia", nvidia_models),
+        )
+    else:
+        providers = (
+            ("nvidia", nvidia_models),
+            ("openrouter", openrouter_models),
+        )
+    return [
+        {"provider": provider, "model": model}
+        for provider, models in providers
+        for model in models
+    ]
+
+
+def _merge_lane_targets(
+    defaults: list[dict[str, str]], configured: list[dict[str, str]]
+) -> list[dict[str, str]]:
+    merged: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    targets = defaults + configured
+    provider_rank = {
+        PRIMARY_PROVIDER: 0,
+        "openrouter" if PRIMARY_PROVIDER == "nvidia" else "nvidia": 1,
+        "ollama": 2,
+        "github_models": 3,
+    }
+    for target in sorted(targets, key=lambda item: provider_rank.get(item["provider"], 4)):
+        key = (target["provider"], target["model"])
+        if key not in seen:
+            seen.add(key)
+            merged.append(target)
+    return merged
+
+
+def _nvidia_env_key() -> str:
+    for name in ("NVIDIA_API_KEY", "NVAPI_KEY", "NIM_API_KEY"):
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _write_env_values(path: Path, values: dict[str, str]) -> None:
+    """Atomically update selected .env assignments while preserving other settings."""
+    for key, value in values.items():
+        if not key.isidentifier() or any(char in value for char in "\r\n\0"):
+            raise ValueError("API settings contain an invalid environment value.")
+
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        lines = []
+
+    updated: set[str] = set()
+    output: list[str] = []
+    for line in lines:
+        match = _ENV_ASSIGNMENT.match(line)
+        key = match.group(1) if match else ""
+        if key not in values:
+            output.append(line)
+        elif key not in updated:
+            output.append(f"{key}={json.dumps(values[key])}")
+            updated.add(key)
+
+    for key, value in values.items():
+        if key not in updated:
+            output.append(f"{key}={json.dumps(value)}")
+
+    temp_path = path.with_name(path.name + ".tmp")
+    try:
+        temp_path.write_text("\n".join(output) + "\n", encoding="utf-8")
+        temp_path.replace(path)
+    except OSError as exc:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_error:
+            raise OSError(
+                "Could not persist API settings or remove the temporary credential file."
+            ) from cleanup_error
+        raise OSError("Could not persist API settings to .env.") from exc
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -148,37 +271,28 @@ CONFIG = HostConfig()
 
 
 def default_routing_settings() -> dict[str, Any]:
+    vision_targets = _ordered_api_targets(
+        _NVIDIA_VISION_MODELS, _OPENROUTER_VISION_MODELS
+    )
+    text_targets = _ordered_api_targets(_NVIDIA_TEXT_MODELS, _OPENROUTER_TEXT_MODELS)
+    local_vision = {"provider": "ollama", "model": "qwen3-vl:8b"}
+    local_tools = {"provider": "ollama", "model": "qwen3.5:9b"}
     return {
         "routing_mode": "auto",  # "auto" (lane classifier + racer) or "manual"
         "race_width": CONFIG.default_race_width,
         "manual_provider": "openrouter",
         "manual_model": "google/gemini-2.5-flash",
+        "primary_provider": PRIMARY_PROVIDER,
         "ollama_base_url": CONFIG.ollama_base_url,
         "github_models_base_url": CONFIG.github_models_base_url,
         "lanes": {
-            "vision": [
-                {"provider": "openrouter", "model": "google/gemini-2.5-flash"},
-                {"provider": "openrouter", "model": "openai/gpt-4.1-mini"},
-                {"provider": "ollama", "model": "qwen3-vl:8b"},
-            ],
-            "tool_calling": [
-                {"provider": "openrouter", "model": "google/gemini-2.5-flash"},
-                {"provider": "openrouter", "model": "openai/gpt-4.1-mini"},
-                {"provider": "ollama", "model": "qwen3.5:9b"},
-            ],
-            "reasoning": [
-                {"provider": "openrouter", "model": "deepseek/deepseek-r1"},
-                {"provider": "openrouter", "model": "google/gemini-2.5-pro"},
-                {"provider": "ollama", "model": "qwen3.5:9b"},
-            ],
-            "simple": [
-                {"provider": "openrouter", "model": "google/gemini-2.5-flash-lite"},
-                {"provider": "openrouter", "model": "openai/gpt-4.1-nano"},
-                {"provider": "ollama", "model": "qwen3.5:9b"},
-            ],
+            "vision": vision_targets + [local_vision],
+            "tool_calling": text_targets + [local_tools],
+            "reasoning": text_targets + [local_tools],
+            "simple": text_targets + [local_tools],
             "global_fallback": [
-                {"provider": "ollama", "model": "qwen3.5:9b"},
-                {"provider": "ollama", "model": "qwen3-vl:8b"},
+                local_tools,
+                local_vision,
             ],
         },
     }
@@ -211,10 +325,22 @@ class SettingsStore:
         self._lock = threading.RLock()
         self._settings = default_routing_settings()
         self._secrets: dict[str, str] = {
+            "nvidia": self._get_nvidia_secret(),
             "openrouter": _get_secret("OPENROUTER_API_KEY", KEYRING_OPENROUTER_KEY),
             "github_models": _get_secret("GITHUB_TOKEN", KEYRING_GITHUB_KEY),
         }
         self._load_disk()
+
+    @staticmethod
+    def _get_nvidia_secret() -> str:
+        env_value = _nvidia_env_key()
+        if env_value:
+            return env_value
+        try:
+            return (keyring.get_password(KEYRING_SERVICE, KEYRING_NVIDIA_KEY) or "").strip()
+        except KeyringError as exc:
+            print(f"[SECURITY] Could not read NVIDIA credential: {exc}", flush=True)
+            return ""
 
     def _load_disk(self) -> None:
         if not self._path.exists():
@@ -254,14 +380,26 @@ class SettingsStore:
 
             raw_lanes = data.get("lanes")
             if isinstance(raw_lanes, dict):
+                try:
+                    defaults_version = int(data.get("lane_defaults_version", 0))
+                except (TypeError, ValueError):
+                    defaults_version = 0
+                merge_defaults = defaults_version < LANE_DEFAULTS_VERSION
                 for queue_name in ALL_QUEUES:
                     if queue_name in raw_lanes:
-                        self._settings["lanes"][queue_name] = _sanitize_targets(
-                            raw_lanes[queue_name]
+                        configured = _sanitize_targets(raw_lanes[queue_name])
+                        self._settings["lanes"][queue_name] = (
+                            _merge_lane_targets(
+                                self._settings["lanes"][queue_name], configured
+                            )
+                            if merge_defaults
+                            else configured
                         )
 
     def _save_disk(self) -> None:
-        payload = json.dumps(self._settings, indent=2)
+        settings_payload = dict(self._settings)
+        settings_payload["lane_defaults_version"] = LANE_DEFAULTS_VERSION
+        payload = json.dumps(settings_payload, indent=2)
         tmp_path = self._path.with_suffix(".tmp")
         tmp_path.write_text(payload, encoding="utf-8")
         tmp_path.replace(self._path)
@@ -273,6 +411,7 @@ class SettingsStore:
                 "race_width": self._settings["race_width"],
                 "manual_provider": self._settings["manual_provider"],
                 "manual_model": self._settings["manual_model"],
+                "primary_provider": PRIMARY_PROVIDER,
                 "ollama_base_url": self._settings["ollama_base_url"],
                 "github_models_base_url": self._settings["github_models_base_url"],
                 "openrouter_base_url": CONFIG.openrouter_base_url,
@@ -281,12 +420,66 @@ class SettingsStore:
                     for k, v in self._settings["lanes"].items()
                 },
                 "credentials": {
+                    "nvidia_configured": bool(self._secrets["nvidia"]),
+                    "nvidia_from_env": bool(_nvidia_env_key()),
+                    "nvidia_key_status": (
+                        "Configured (nvapi-••••)"
+                        if self._secrets["nvidia"]
+                        else "Not configured"
+                    ),
                     "openrouter_configured": bool(self._secrets["openrouter"]),
                     "openrouter_from_env": bool(os.getenv("OPENROUTER_API_KEY", "").strip()),
+                    "openrouter_key_status": (
+                        "Configured (sk-or-••••)"
+                        if self._secrets["openrouter"]
+                        else "Not configured"
+                    ),
                     "github_models_configured": bool(self._secrets["github_models"]),
                     "github_models_from_env": bool(os.getenv("GITHUB_TOKEN", "").strip()),
                 },
             }
+
+    def save_provider_settings(
+        self,
+        nvidia_api_key: str,
+        openrouter_api_key: str,
+        primary_provider: str,
+    ) -> dict[str, Any]:
+        global PRIMARY_PROVIDER
+
+        provider = primary_provider.strip().lower()
+        if provider not in ("nvidia", "openrouter"):
+            raise ValueError("primary_provider must be 'nvidia' or 'openrouter'.")
+
+        supplied_nvidia_key = nvidia_api_key.strip()
+        supplied_openrouter_key = openrouter_api_key.strip()
+        if any(
+            char in value
+            for value in (supplied_nvidia_key, supplied_openrouter_key)
+            for char in "\r\n\0"
+        ):
+            raise ValueError("API keys cannot contain newlines or null characters.")
+
+        with self._lock:
+            nvidia_key = supplied_nvidia_key or self._secrets["nvidia"]
+            openrouter_key = supplied_openrouter_key or self._secrets["openrouter"]
+            _write_env_values(
+                ENV_FILE,
+                {
+                    "NVIDIA_API_KEY": nvidia_key,
+                    "OPENROUTER_API_KEY": openrouter_key,
+                    "PRIMARY_PROVIDER": provider,
+                },
+            )
+
+            os.environ["NVIDIA_API_KEY"] = nvidia_key
+            os.environ["OPENROUTER_API_KEY"] = openrouter_key
+            os.environ["PRIMARY_PROVIDER"] = provider
+            self._secrets["nvidia"] = nvidia_key
+            self._secrets["openrouter"] = openrouter_key
+            self._settings["primary_provider"] = provider
+            PRIMARY_PROVIDER = provider
+            return self.snapshot()
 
     def get_secret(self, provider: str) -> str:
         with self._lock:
@@ -294,6 +487,7 @@ class SettingsStore:
 
     def set_secret(self, provider: str, api_key: str) -> bool:
         key_map = {
+            "nvidia": KEYRING_NVIDIA_KEY,
             "openrouter": KEYRING_OPENROUTER_KEY,
             "github_models": KEYRING_GITHUB_KEY,
         }
@@ -309,20 +503,33 @@ class SettingsStore:
 
     def clear_secret(self, provider: str) -> bool:
         key_map = {
-            "openrouter": ("OPENROUTER_API_KEY", KEYRING_OPENROUTER_KEY),
-            "github_models": ("GITHUB_TOKEN", KEYRING_GITHUB_KEY),
+            "nvidia": (
+                ("NVIDIA_API_KEY", "NVAPI_KEY", "NIM_API_KEY"),
+                KEYRING_NVIDIA_KEY,
+            ),
+            "openrouter": (("OPENROUTER_API_KEY",), KEYRING_OPENROUTER_KEY),
+            "github_models": (("GITHUB_TOKEN",), KEYRING_GITHUB_KEY),
         }
         if provider not in key_map:
             raise ValueError(f"Provider {provider!r} does not use an API key.")
-        env_name, keyring_key = key_map[provider]
+        env_names, keyring_key = key_map[provider]
         try:
             keyring.delete_password(KEYRING_SERVICE, keyring_key)
         except PasswordDeleteError:
             pass
-        env_fallback = os.getenv(env_name, "").strip()
+
+        if provider == "github_models":
+            env_fallback = os.getenv("GITHUB_TOKEN", "").strip()
+            with self._lock:
+                self._secrets[provider] = env_fallback
+            return bool(env_fallback)
+
         with self._lock:
-            self._secrets[provider] = env_fallback
-        return bool(env_fallback)
+            _write_env_values(ENV_FILE, {name: "" for name in env_names})
+            for name in env_names:
+                os.environ.pop(name, None)
+            self._secrets[provider] = ""
+        return False
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:

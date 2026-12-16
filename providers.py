@@ -276,7 +276,7 @@ class OpenRouterProvider:
                 reason="auth_error",
             )
         body: dict[str, Any] = {
-            "model": model,
+            "model": model.removeprefix("openrouter/"),
             "messages": messages,
             "stream": False,
         }
@@ -347,9 +347,122 @@ class OpenRouterProvider:
         return message
 
 
+class NvidiaNimProvider:
+    """OpenAI-compatible client for NVIDIA NIM chat-completion models."""
+
+    BASE_URL = "https://integrate.api.nvidia.com/v1"
+    MODELS = (
+        ("nvidia/nemotron-nano-12b-v2-vl", True, False, False),
+        ("meta/llama-3.2-90b-vision-instruct", True, False, False),
+        ("meta/llama-3.2-11b-vision-instruct", True, False, False),
+        ("nvidia/llama-3.3-nemotron-super-49b-v1", False, True, True),
+        ("meta/llama-3.3-70b-instruct", False, True, False),
+        ("qwen/qwen2.5-72b-instruct", False, True, False),
+    )
+
+    def __init__(self, client: httpx.AsyncClient):
+        self.client = client
+
+    async def list_models(self) -> list[ModelCatalogEntry]:
+        return [
+            ModelCatalogEntry(
+                provider="nvidia",
+                id=model,
+                name=model,
+                supports_vision=vision,
+                supports_tools=tools,
+                supports_reasoning=reasoning,
+                pricing_label="NVIDIA NIM",
+            )
+            for model, vision, tools, reasoning in self.MODELS
+        ]
+
+    async def complete(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        api_key: str,
+        lane: str = "simple",
+    ) -> dict[str, Any]:
+        if not api_key.strip():
+            raise ProviderError(
+                "NVIDIA API key is not configured.",
+                provider="nvidia",
+                model=model,
+                reason="auth_error",
+            )
+
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+        }
+        body.update(openrouter_payload_defaults(lane))
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+
+        try:
+            resp = await self.client.post(
+                f"{self.BASE_URL}/chat/completions",
+                json=body,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                timeout=90.0,
+            )
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                f"NVIDIA NIM request failed: {exc}",
+                provider="nvidia",
+                model=model,
+                reason="network_error",
+            ) from exc
+
+        if resp.status_code >= 400:
+            message = _extract_error_message(resp.text)
+            raise ProviderError(
+                f"NVIDIA NIM HTTP {resp.status_code}: {message}",
+                provider="nvidia",
+                model=model,
+                http_status=resp.status_code,
+                reason=_classify_http_failure(resp.status_code, resp.text),
+            )
+
+        data = resp.json()
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ProviderError(
+                "NVIDIA NIM response missing choices.",
+                provider="nvidia",
+                model=model,
+            )
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise ProviderError(
+                "NVIDIA NIM response missing assistant message.",
+                provider="nvidia",
+                model=model,
+            )
+        return message
+
+
 class OllamaProvider:
     def __init__(self, client: httpx.AsyncClient):
         self.client = client
+
+    async def is_available(self, base_url: str) -> bool:
+        try:
+            response = await self.client.get(
+                f"{base_url.rstrip('/')}/api/tags",
+                timeout=0.35,
+            )
+        except httpx.HTTPError:
+            return False
+        return response.status_code < 400
 
     async def list_models(self, base_url: str) -> tuple[bool, list[ModelCatalogEntry], str]:
         url = base_url.rstrip("/")

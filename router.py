@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -7,12 +8,14 @@ from typing import Any, Awaitable, Callable
 from config import SettingsStore
 from providers import (
     GitHubModelsProvider,
+    NvidiaNimProvider,
     OllamaProvider,
     OpenRouterProvider,
     ProviderError,
 )
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
+logger = logging.getLogger("bluey.router")
 
 _VISION_PATTERNS = re.compile(
     r"\b(screen|screenshot|look at|what'?s on|what is on|see my|read the|visible|"
@@ -120,11 +123,13 @@ class ModelRacer:
     def __init__(
         self,
         settings: SettingsStore,
+        nvidia: NvidiaNimProvider,
         openrouter: OpenRouterProvider,
         ollama: OllamaProvider,
         github_models: GitHubModelsProvider,
     ):
         self.settings = settings
+        self.nvidia = nvidia
         self.openrouter = openrouter
         self.ollama = ollama
         self.github_models = github_models
@@ -132,6 +137,8 @@ class ModelRacer:
     def _is_provider_ready(self, provider: str) -> bool:
         if provider == "ollama":
             return True
+        if provider == "nvidia":
+            return bool(self.settings.get_secret("nvidia"))
         if provider == "openrouter":
             return bool(self.settings.get_secret("openrouter"))
         if provider == "github_models":
@@ -163,6 +170,18 @@ class ModelRacer:
                 seen.add(key)
                 deduped.append({"provider": provider, "model": model})
 
+        primary_provider = (
+            snap["manual_provider"]
+            if snap["routing_mode"] == "manual"
+            else snap["primary_provider"]
+        )
+        provider_rank = {
+            primary_provider: 0,
+            "openrouter" if primary_provider == "nvidia" else "nvidia": 1,
+            "ollama": 2,
+            "github_models": 3,
+        }
+        deduped.sort(key=lambda item: provider_rank.get(item["provider"], 4))
         return deduped, max(1, min(4, race_width))
 
     async def _invoke_single(
@@ -175,7 +194,15 @@ class ModelRacer:
     ) -> tuple[dict[str, Any], int]:
         snap = self.settings.snapshot()
         started = time.perf_counter()
-        if provider == "openrouter":
+        if provider == "nvidia":
+            message = await self.nvidia.complete(
+                model=model,
+                messages=messages,
+                tools=tools,
+                api_key=self.settings.get_secret("nvidia"),
+                lane=lane,
+            )
+        elif provider == "openrouter":
             message = await self.openrouter.complete(
                 model=model,
                 messages=messages,
@@ -215,10 +242,17 @@ class ModelRacer:
         on_progress: ProgressCallback | None = None,
     ) -> RaceResult:
         candidates, race_width = self._build_candidate_queue(lane)
+        if any(candidate["provider"] == "ollama" for candidate in candidates):
+            ollama_url = self.settings.snapshot()["ollama_base_url"]
+            if not await self.ollama.is_available(ollama_url):
+                candidates = [
+                    candidate for candidate in candidates
+                    if candidate["provider"] != "ollama"
+                ]
         if not candidates:
             raise ProviderError(
                 f"No configured models available for lane '{lane}'. "
-                "Add an OpenRouter/GitHub API key or assign an Ollama model in the Web UI.",
+                "Configure an NVIDIA/OpenRouter API key or a reachable Ollama model.",
                 provider="router",
                 model="",
                 reason="no_candidates",
@@ -228,6 +262,7 @@ class ModelRacer:
         active_tasks: dict[asyncio.Task[tuple[dict[str, Any], int]], tuple[str, str, float]] = {}
         attempts: list[AttemptRecord] = []
         last_error: ProviderError | None = None
+        blocked_providers: set[str] = set()
 
         async def emit(payload: dict[str, Any]) -> None:
             if on_progress is not None:
@@ -235,9 +270,17 @@ class ModelRacer:
 
         def launch_next() -> bool:
             nonlocal queue_index
+            while (
+                queue_index < len(candidates)
+                and candidates[queue_index]["provider"] in blocked_providers
+            ):
+                queue_index += 1
             if queue_index >= len(candidates):
                 return False
             target = candidates[queue_index]
+            active_providers = {active[0] for active in active_tasks.values()}
+            if active_providers and target["provider"] not in active_providers:
+                return False
             queue_index += 1
             provider = target["provider"]
             model = target["model"]
@@ -269,6 +312,8 @@ class ModelRacer:
                 )
 
                 for task in done:
+                    if task not in active_tasks:
+                        continue
                     provider, model, started = active_tasks.pop(task)
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
@@ -286,6 +331,47 @@ class ModelRacer:
                                 error=str(exc),
                             )
                         )
+                        if exc.http_status in (401, 402, 403):
+                            blocked_providers.add(provider)
+                            next_provider = next(
+                                (
+                                    candidate["provider"]
+                                    for candidate in candidates[queue_index:]
+                                    if candidate["provider"] != provider
+                                    and candidate["provider"] not in blocked_providers
+                                ),
+                                None,
+                            )
+                            logger.warning(
+                                "[Router] Shifting from %s to %s after HTTP %s.",
+                                provider,
+                                next_provider or "remaining candidates",
+                                exc.http_status,
+                            )
+                            cancelled: list[asyncio.Task[tuple[dict[str, Any], int]]] = []
+                            for active_task, (active_provider, active_model, active_started) in list(
+                                active_tasks.items()
+                            ):
+                                if active_provider == provider:
+                                    active_task.cancel()
+                                    cancelled.append(active_task)
+                                    active_tasks.pop(active_task)
+                                    attempts.append(
+                                        AttemptRecord(
+                                            provider=active_provider,
+                                            model=active_model,
+                                            status="cancelled",
+                                            latency_ms=int(
+                                                (time.perf_counter() - active_started) * 1000
+                                            ),
+                                            reason="provider_auth_or_billing_failure",
+                                        )
+                                    )
+                            if cancelled:
+                                await asyncio.gather(*cancelled, return_exceptions=True)
+                            while len(active_tasks) < race_width and launch_next():
+                                pass
+                            continue
                         next_target = (
                             candidates[queue_index]
                             if queue_index < len(candidates)
@@ -368,6 +454,8 @@ class ModelRacer:
                         message=message,
                         attempts=attempts,
                     )
+                while len(active_tasks) < race_width and launch_next():
+                    pass
         finally:
             if active_tasks:
                 for t in active_tasks:

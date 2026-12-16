@@ -95,6 +95,8 @@ class SmoothCursorEngine:
     def set_active_goal(self, goal: str) -> None:
         """Stores the current user command so click guards know if Close was requested."""
         self._active_goal = (goal or "").strip()
+        if self.overlay is not None and hasattr(self.overlay, "set_active_goal"):
+            self.overlay.set_active_goal(self._active_goal)
 
     def set_working(self, active: bool, label: str = "") -> None:
         self._working = active
@@ -104,6 +106,8 @@ class SmoothCursorEngine:
         if self.overlay is not None:
             if hasattr(self.overlay, "set_working_state"):
                 self.overlay.set_working_state(active, label)
+            elif hasattr(self.overlay, "set_working"):
+                self.overlay.set_working(active, label)
             elif hasattr(self.overlay, "set_hint"):
                 self.overlay.set_hint(label if active else "")
 

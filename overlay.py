@@ -1,16 +1,19 @@
 import ctypes
+import logging
 import math
 import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
-
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+
+logger = logging.getLogger("bluey.overlay")
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 kernel32 = ctypes.windll.kernel32
+ole32 = ctypes.windll.ole32
 
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
@@ -29,19 +32,18 @@ DIB_RGB_COLORS = 0
 
 HUD_W = 368
 HUD_H = 72
+
 SPOT_SIZE = 240
 SPOT_HALF = SPOT_SIZE // 2
 GRID_STEP = 18
-_LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
 
+_LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
-
 class SIZE(ctypes.Structure):
     _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
-
 
 class BLENDFUNCTION(ctypes.Structure):
     _fields_ = [
@@ -50,7 +52,6 @@ class BLENDFUNCTION(ctypes.Structure):
         ("SourceConstantAlpha", ctypes.c_byte),
         ("AlphaFormat", ctypes.c_byte),
     ]
-
 
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
@@ -67,11 +68,9 @@ class BITMAPINFOHEADER(ctypes.Structure):
         ("biClrImportant", wintypes.DWORD),
     ]
 
-
 WNDPROC = ctypes.WINFUNCTYPE(
     ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
 )
-
 
 class WNDCLASSEXW(ctypes.Structure):
     _fields_ = [
@@ -89,10 +88,71 @@ class WNDCLASSEXW(ctypes.Structure):
         ("hIconSm", wintypes.HICON),
     ]
 
+ole32.CoInitialize.argtypes = [wintypes.LPVOID]
+ole32.CoInitialize.restype = ctypes.HRESULT
+ole32.CoUninitialize.argtypes = []
+ole32.CoUninitialize.restype = None
+
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
 user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.DefWindowProcW.restype = ctypes.c_ssize_t
 
+user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+user32.RegisterClassExW.restype = wintypes.ATOM
+
+user32.CreateWindowExW.argtypes = [
+    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+]
+user32.CreateWindowExW.restype = wintypes.HWND
+
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.GetDC.restype = wintypes.HDC
+
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+
+user32.UpdateLayeredWindow.argtypes = [
+    wintypes.HWND, wintypes.HDC, ctypes.POINTER(POINT), ctypes.POINTER(SIZE),
+    wintypes.HDC, ctypes.POINTER(POINT), wintypes.COLORREF,
+    ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD,
+]
+user32.UpdateLayeredWindow.restype = wintypes.BOOL
+
+user32.PeekMessageW.argtypes = [
+    ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT
+]
+user32.PeekMessageW.restype = wintypes.BOOL
+
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.TranslateMessage.restype = wintypes.BOOL
+
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.DispatchMessageW.restype = ctypes.c_ssize_t
+
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.DeleteDC.restype = wintypes.BOOL
+
+gdi32.CreateDIBSection.argtypes = [
+    wintypes.HDC, ctypes.POINTER(BITMAPINFOHEADER), wintypes.UINT,
+    ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+]
+gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+
+gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi32.SelectObject.restype = wintypes.HGDIOBJ
+
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteObject.restype = wintypes.BOOL
 
 def _load_font(size: int, bold: bool = False):
     candidates = (
@@ -107,32 +167,39 @@ def _load_font(size: int, bold: bool = False):
             continue
     return ImageFont.load_default()
 
-
 def _build_subtle_spotlight(size: int, rgb: tuple, max_alpha: int) -> Image.Image:
     half = size // 2
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    for i in range(24, 0, -1):
-        t = i / 24
-        radius = int(half * 0.90 * t)
-        alpha = int(max_alpha * ((1.0 - t) ** 2.1))
-        if alpha > 0 and radius > 0:
+    steps = 24
+    for i in range(steps, 0, -1):
+        t = i / steps
+        r = int(half * 0.90 * t)
+        falloff = (1.0 - t) ** 2.1
+        alpha = int(max_alpha * falloff)
+        if alpha > 0 and r > 0:
             draw.ellipse(
-                [half - radius, half - radius, half + radius, half + radius],
+                [half - r, half - r, half + r, half + r],
                 fill=(rgb[0], rgb[1], rgb[2], alpha),
             )
     return img.filter(ImageFilter.GaussianBlur(radius=6))
 
-
 def _push_rgba_to_layered_window(hwnd: int, img: Image.Image, dst_x: int, dst_y: int) -> None:
-    """Uploads a 32-bit premultiplied ARGB Pillow image directly to a Win32 layered window."""
+    if not hwnd:
+        return
     w, h = img.size
-    rgb = img.convert("RGBA")
-    r, g, b, a = rgb.split()
+    r, g, b, a = img.convert("RGBa").split()
     bgra_bytes = Image.merge("RGBA", (b, g, r, a)).tobytes()
 
     hdc_screen = user32.GetDC(None)
+    if not hdc_screen:
+        logger.error("GetDC failed while updating layered overlay window.")
+        return
     hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+    if not hdc_mem:
+        logger.error("CreateCompatibleDC failed while updating layered overlay window.")
+        user32.ReleaseDC(None, hdc_screen)
+        return
 
     bmi = BITMAPINFOHEADER()
     bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -146,7 +213,8 @@ def _push_rgba_to_layered_window(hwnd: int, img: Image.Image, dst_x: int, dst_y:
     hbitmap = gdi32.CreateDIBSection(
         hdc_mem, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0
     )
-    if not hbitmap:
+    if not hbitmap or not bits.value:
+        logger.error("CreateDIBSection failed while updating layered overlay window.")
         gdi32.DeleteDC(hdc_mem)
         user32.ReleaseDC(None, hdc_screen)
         return
@@ -159,7 +227,7 @@ def _push_rgba_to_layered_window(hwnd: int, img: Image.Image, dst_x: int, dst_y:
     pt_src = POINT(0, 0)
     blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
 
-    user32.UpdateLayeredWindow(
+    updated = user32.UpdateLayeredWindow(
         hwnd,
         hdc_screen,
         ctypes.byref(pt_dst),
@@ -170,12 +238,14 @@ def _push_rgba_to_layered_window(hwnd: int, img: Image.Image, dst_x: int, dst_y:
         ctypes.byref(blend),
         ULW_ALPHA,
     )
+    if not updated:
+        logger.error("UpdateLayeredWindow failed while rendering the overlay.")
 
-    gdi32.SelectObject(hdc_mem, old_bmp)
+    if old_bmp:
+        gdi32.SelectObject(hdc_mem, old_bmp)
     gdi32.DeleteObject(hbitmap)
     gdi32.DeleteDC(hdc_mem)
     user32.ReleaseDC(None, hdc_screen)
-
 
 @dataclass
 class _OverlayState:
@@ -185,6 +255,7 @@ class _OverlayState:
     x: int = 960
     y: int = 540
     hint: str = ""
+    active_goal: str = ""
     working_label: str = ""
     working_since: float = 0.0
     click_pulse_until: float = 0.0
@@ -193,13 +264,8 @@ class _OverlayState:
     scroll_pulse_until: float = 0.0
     scroll_dir: int = 0
 
-
 class BlueyWindowsOverlay:
-    """
-    Per-pixel alpha-blended, click-through Windows HUD:
-    1. A Dynamic-Island-style pill at the top-right or top-center.
-    2. An anti-aliased glowing cyan cursor halo with click shockwave.
-    """
+    """64-bit & COM-safe Loader-3 Top-Corner HUD + All-Action Cursor Spotlight."""
 
     def __init__(self, corner: str = "top_right") -> None:
         self.corner = corner
@@ -209,15 +275,18 @@ class BlueyWindowsOverlay:
         self._font_title = _load_font(11, bold=True)
         self._font_sub = _load_font(11, bold=False)
         self._font_timer = _load_font(11, bold=True)
-        self._spot_cyan = _build_subtle_spotlight(SPOT_SIZE, (56, 189, 248), 42)
-        self._spot_slate = _build_subtle_spotlight(SPOT_SIZE, (148, 163, 184), 38)
-        self._spot_amber = _build_subtle_spotlight(SPOT_SIZE, (245, 158, 11), 48)
+
+        self._spot_cyan = _build_subtle_spotlight(SPOT_SIZE, (56, 189, 248), max_alpha=42)
+        self._spot_slate = _build_subtle_spotlight(SPOT_SIZE, (148, 163, 184), max_alpha=38)
+        self._spot_amber = _build_subtle_spotlight(SPOT_SIZE, (245, 158, 11), max_alpha=48)
+
         self._hud_alpha = 0.0
         self._spot_alpha = 0.0
         self._prev_x = 960.0
         self._prev_y = 540.0
         self._vel_x = 0.0
         self._vel_y = 0.0
+
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
         self._ready.wait(timeout=2.0)
@@ -242,6 +311,10 @@ class BlueyWindowsOverlay:
         with self._lock:
             self._state.hint = hint or ""
 
+    def set_active_goal(self, goal: str) -> None:
+        with self._lock:
+            self._state.active_goal = (goal or "").strip()
+
     def set_hover_locked(self, locked: bool) -> None:
         with self._lock:
             self._state.hover_locked = bool(locked)
@@ -253,11 +326,16 @@ class BlueyWindowsOverlay:
             if active:
                 if not was_working:
                     self._state.working_since = time.monotonic()
-                self._state.working_label = self._humanize_label(label)
+                chosen = label or self._state.active_goal
+                self._state.working_label = self._humanize_label(chosen)
             else:
                 self._state.working_label = ""
                 self._state.cursor_visible = False
                 self._state.hover_locked = False
+
+    # Compatibility alias for callers invoking set_working()
+    def set_working(self, active: bool, label: str = "") -> None:
+        self.set_working_state(active, label)
 
     def pulse_click(self, button: str = "left", clicks: int = 1) -> None:
         with self._lock:
@@ -283,89 +361,11 @@ class BlueyWindowsOverlay:
     def _humanize_label(raw: str) -> str:
         clean = (raw or "").strip()
         if not clean or clean.lower() in ("click", "target", "left_click"):
-            return "Moving cursor to target..."
+            return "Moving cursor to target…"
         for prefix in ("Supervisor -> Vision:", "Supervisor:", "Bluey:"):
             if clean.startswith(prefix):
                 clean = clean[len(prefix):].strip()
         return clean[:40]
-
-    @staticmethod
-    def _render_loader3_spinner(now: float, out_size: int = 28) -> Image.Image:
-        scale = 2
-        size = out_size * scale
-        cx = size / 2.0
-        cy = size * 0.40
-        img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
-
-        blade_count = 8
-        phase = (now * 1.35) % 1.0
-        active_head = phase * blade_count
-        angle_offset = phase * (2.0 * math.pi)
-        orbit_radius = size * 0.23
-        cube_half = size * 0.075
-
-        for index in range(blade_count):
-            angle = (2.0 * math.pi * index / blade_count) - (math.pi / 2.0) + angle_offset * 0.15
-            distance = ((active_head - index) % blade_count) / blade_count
-            intensity = max(0.18, (1.0 - distance) ** 1.65)
-            alpha = int(255 * (0.45 + intensity * 0.55))
-            base_color = (
-                int(56 + (248 - 56) * intensity),
-                int(189 + (250 - 189) * intensity),
-                int(248 + (252 - 248) * intensity),
-            )
-            x = cx + math.cos(angle) * orbit_radius
-            y = cy + math.sin(angle) * orbit_radius * 0.62
-            top = (x, y - cube_half)
-            left = (x - cube_half, y - cube_half * 0.5)
-            center = (x, y)
-            right = (x + cube_half, y - cube_half * 0.5)
-            bottom = (x, y + cube_half)
-            left_bottom = (x - cube_half, y + cube_half * 0.5)
-            right_bottom = (x + cube_half, y + cube_half * 0.5)
-
-            def shade(factor: float) -> tuple[int, int, int, int]:
-                return (
-                    min(255, int(base_color[0] * factor)),
-                    min(255, int(base_color[1] * factor)),
-                    min(255, int(base_color[2] * factor)),
-                    alpha,
-                )
-
-            draw.polygon([top, right, center, left], fill=shade(1.0))
-            draw.polygon([left, center, bottom, left_bottom], fill=shade(0.55))
-            draw.polygon([center, right, right_bottom, bottom], fill=shade(0.76))
-            edge = (*base_color, alpha)
-            draw.line([top, right, center, left, top], fill=edge, width=1)
-            draw.line([left, left_bottom, bottom, right_bottom, right], fill=edge, width=1)
-
-        ground_top = size * 0.66
-        ground_bottom = size * 0.90
-        ground_left = size * 0.24
-        ground_right = size * 0.76
-        ground_color = (56, 189, 248, 175)
-        draw.polygon(
-            [
-                (cx, ground_top),
-                (ground_right, ground_bottom),
-                (ground_left, ground_bottom),
-            ],
-            fill=(8, 47, 73, 80),
-            outline=ground_color,
-        )
-        draw.line(
-            [(ground_left + 2, ground_bottom - 1), (ground_right - 2, ground_bottom - 1)],
-            fill=(125, 211, 252, 220),
-            width=1,
-        )
-        ground_glow_y = ground_bottom - size * 0.035
-        draw.ellipse(
-            [cx - size * 0.11, ground_glow_y - 1, cx + size * 0.11, ground_glow_y + 1],
-            fill=(56, 189, 248, 220),
-        )
-
-        return img.resize((out_size, out_size), resample=_LANCZOS)
 
     def _create_layered_hwnd(self, class_name: str, wndproc: WNDPROC, w: int, h: int) -> int:
         hinst = kernel32.GetModuleHandleW(None)
@@ -387,49 +387,82 @@ class BlueyWindowsOverlay:
             ex_style, class_name, class_name, WS_POPUP, 0, 0, w, h, None, None, hinst, None
         )
 
+    @staticmethod
+    def _render_loader3_spinner(now: float, out_size: int = 28) -> Image.Image:
+        scale = 2
+        sz = out_size * scale
+        cx = cy = sz / 2.0
+        img = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        num_blades = 8
+        inner_r = sz * 0.19
+        outer_r = sz * 0.42
+        stroke_w = max(3, int(sz * 0.085))
+
+        phase = (now * 1.35) % 1.0
+        active_head = phase * num_blades
+
+        for i in range(num_blades):
+            angle_rad = (2.0 * math.pi * i) / num_blades - (math.pi / 2.0)
+            dist = ((active_head - i) % num_blades) / num_blades
+            intensity = max(0.16, (1.0 - dist) ** 1.75)
+
+            r = int(56 + (248 - 56) * intensity)
+            g = int(189 + (250 - 189) * intensity)
+            b = int(248 + (252 - 248) * intensity)
+            a = int(255 * intensity)
+
+            x1 = cx + math.cos(angle_rad) * inner_r
+            y1 = cy + math.sin(angle_rad) * inner_r
+            x2 = cx + math.cos(angle_rad) * outer_r
+            y2 = cy + math.sin(angle_rad) * outer_r
+
+            draw.line([(x1, y1), (x2, y2)], fill=(r, g, b, a), width=stroke_w)
+            cap_r = stroke_w / 2.0
+            draw.ellipse([x1 - cap_r, y1 - cap_r, x1 + cap_r, y1 + cap_r], fill=(r, g, b, a))
+            draw.ellipse([x2 - cap_r, y2 - cap_r, x2 + cap_r, y2 + cap_r], fill=(r, g, b, a))
+
+        return img.resize((out_size, out_size), resample=_LANCZOS)
+
     def _render_top_hud(self, st: _OverlayState, now: float, alpha_mult: float) -> Image.Image:
         pad = 10
         box_w = HUD_W - pad * 2
         box_h = HUD_H - pad * 2
         x1, y1 = pad, pad
         x2, y2 = pad + box_w, pad + box_h
+        radius = 16
+
         shadow = Image.new("RGBA", (HUD_W, HUD_H), (0, 0, 0, 0))
-        shadow_draw = ImageDraw.Draw(shadow)
-        shadow_draw.rounded_rectangle(
+        sdraw = ImageDraw.Draw(shadow)
+        sdraw.rounded_rectangle(
             [x1, y1 + 2, x2, y2 + 4],
-            radius=16,
+            radius=radius,
             fill=(2, 6, 23, 150),
         )
         canvas = shadow.filter(ImageFilter.GaussianBlur(radius=5))
         draw = ImageDraw.Draw(canvas)
+
         draw.rounded_rectangle(
             [x1, y1, x2, y2],
-            radius=16,
+            radius=radius,
             fill=(11, 16, 28, 244),
             outline=(51, 65, 85, 230),
             width=1,
         )
 
-        spinner = self._render_loader3_spinner(now, out_size=32)
-        canvas.alpha_composite(spinner, (x1 + 14, y1 + (box_h - 28) // 2))
+        spinner_img = self._render_loader3_spinner(now, out_size=28)
+        spin_x = x1 + 14
+        spin_y = y1 + (box_h - 28) // 2
+        canvas.alpha_composite(spinner_img, (spin_x, spin_y))
 
         elapsed = max(0.0, now - st.working_since) if st.working_since else 0.0
         status_text = st.working_label or self._humanize_label(st.hint)
 
-        draw.text(
-            (x1 + 52, y1 + 9),
-            "BLUEY WORKING",
-            fill=(56, 189, 248, 255),
-            font=self._font_title,
-        )
-        draw.text(
-            (x1 + 52, y1 + 26),
-            status_text,
-            fill=(226, 232, 240, 245),
-            font=self._font_sub,
-        )
+        draw.text((x1 + 52, y1 + 9), "BLUEY WORKING", fill=(56, 189, 248, 255), font=self._font_title)
+        draw.text((x1 + 52, y1 + 26), status_text, fill=(226, 232, 240, 245), font=self._font_sub)
 
-        timer = f"{elapsed:.1f}s"
+        timer_str = f"{elapsed:.1f}s"
         badge_w = 46
         bx1 = x2 - badge_w - 12
         by1 = y1 + 14
@@ -442,23 +475,15 @@ class BlueyWindowsOverlay:
             outline=(51, 65, 85, 200),
             width=1,
         )
-        draw.text(
-            (bx1 + 8, by1 + 4),
-            timer,
-            fill=(148, 163, 184, 255),
-            font=self._font_timer,
-        )
+        draw.text((bx1 + 8, by1 + 4), timer_str, fill=(148, 163, 184, 255), font=self._font_timer)
 
         if alpha_mult < 0.999:
             r, g, b, a = canvas.split()
             a = a.point(lambda p: int(p * alpha_mult))
             canvas = Image.merge("RGBA", (r, g, b, a))
-
         return canvas
 
-    def _render_spotlight_cursor(
-        self, st: _OverlayState, now: float, alpha_mult: float
-    ) -> Image.Image:
+    def _render_spotlight_cursor(self, st: _OverlayState, now: float, alpha_mult: float) -> Image.Image:
         cx = cy = SPOT_HALF
         is_right = st.click_pulse_until > now and st.click_button == "right"
 
@@ -488,7 +513,8 @@ class BlueyWindowsOverlay:
                 dy = gy - cy
                 dist = math.hypot(dx, dy)
                 if 14.0 <= dist <= max_r:
-                    dot_alpha = int(130 * ((1.0 - dist / max_r) ** 1.7))
+                    falloff = (1.0 - dist / max_r) ** 1.7
+                    dot_alpha = int(130 * falloff)
                     if dot_alpha > 8:
                         draw.ellipse(
                             [gx - 1, gy - 1, gx + 1, gy + 1],
@@ -515,7 +541,7 @@ class BlueyWindowsOverlay:
             s_prog = 1.0 - ((st.scroll_pulse_until - now) / 0.38)
             sa = max(0, int(215 * (1.0 - s_prog)))
             shift = int(s_prog * 16) * (-1 if st.scroll_dir >= 0 else 1)
-            start_ang, end_ang = ((215, 325) if st.scroll_dir >= 0 else (35, 145))
+            start_ang, end_ang = (215, 325) if st.scroll_dir >= 0 else (35, 145)
             for ring_idx in range(2):
                 sr = 17 + ring_idx * 8
                 draw.arc(
@@ -552,94 +578,103 @@ class BlueyWindowsOverlay:
             r, g, b, a = base.split()
             a = a.point(lambda p: int(p * alpha_mult))
             base = Image.merge("RGBA", (r, g, b, a))
+
         return base
 
     def _run_loop(self) -> None:
-        @WNDPROC
-        def wndproc(hwnd, msg, wparam, lparam):
-            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        com_result = ole32.CoInitialize(None)
+        if com_result < 0:
+            logger.error("CoInitialize failed on the overlay worker thread: HRESULT 0x%08X", com_result)
+            self._ready.set()
+            return
+        try:
+            @WNDPROC
+            def wndproc(hwnd, msg, wparam, lparam):
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
-        hud_hwnd = self._create_layered_hwnd("BlueyLoader3Hud", wndproc, HUD_W, HUD_H)
-        spot_hwnd = self._create_layered_hwnd(
-            "BlueySpotlightCursor", wndproc, SPOT_SIZE, SPOT_SIZE
-        )
-        self._ready.set()
+            hud_hwnd = self._create_layered_hwnd("BlueyLoader3Hud", wndproc, HUD_W, HUD_H)
+            spot_hwnd = self._create_layered_hwnd("BlueySpotlightCursor", wndproc, SPOT_SIZE, SPOT_SIZE)
+            self._ready.set()
 
-        msg = wintypes.MSG()
-        hud_shown = False
-        spot_shown = False
+            msg = wintypes.MSG()
+            hud_shown = False
+            spot_shown = False
 
-        while True:
-            while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
-                user32.TranslateMessage(ctypes.byref(msg))
-                user32.DispatchMessageW(ctypes.byref(msg))
+            while True:
+                try:
+                    while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                        user32.TranslateMessage(ctypes.byref(msg))
+                        user32.DispatchMessageW(ctypes.byref(msg))
 
-            with self._lock:
-                st = _OverlayState(
-                    cursor_visible=self._state.cursor_visible,
-                    working=self._state.working,
-                    hover_locked=self._state.hover_locked,
-                    x=self._state.x,
-                    y=self._state.y,
-                    hint=self._state.hint,
-                    working_label=self._state.working_label,
-                    working_since=self._state.working_since,
-                    click_pulse_until=self._state.click_pulse_until,
-                    click_button=self._state.click_button,
-                    click_count=self._state.click_count,
-                    scroll_pulse_until=self._state.scroll_pulse_until,
-                    scroll_dir=self._state.scroll_dir,
-                )
+                    with self._lock:
+                        st = _OverlayState(
+                            cursor_visible=self._state.cursor_visible,
+                            working=self._state.working,
+                            hover_locked=self._state.hover_locked,
+                            x=self._state.x,
+                            y=self._state.y,
+                            hint=self._state.hint,
+                            active_goal=self._state.active_goal,
+                            working_label=self._state.working_label,
+                            working_since=self._state.working_since,
+                            click_pulse_until=self._state.click_pulse_until,
+                            click_button=self._state.click_button,
+                            click_count=self._state.click_count,
+                            scroll_pulse_until=self._state.scroll_pulse_until,
+                            scroll_dir=self._state.scroll_dir,
+                        )
 
-            now = time.monotonic()
-            screen_w = max(1, int(user32.GetSystemMetrics(0)))
+                    now = time.monotonic()
+                    screen_w = max(1, int(user32.GetSystemMetrics(0)))
 
-            inst_vx = st.x - self._prev_x
-            inst_vy = st.y - self._prev_y
-            self._vel_x = self._vel_x * 0.55 + inst_vx * 0.45
-            self._vel_y = self._vel_y * 0.55 + inst_vy * 0.45
-            self._prev_x = float(st.x)
-            self._prev_y = float(st.y)
+                    inst_vx = st.x - self._prev_x
+                    inst_vy = st.y - self._prev_y
+                    self._vel_x = self._vel_x * 0.55 + inst_vx * 0.45
+                    self._vel_y = self._vel_y * 0.55 + inst_vy * 0.45
+                    self._prev_x = float(st.x)
+                    self._prev_y = float(st.y)
 
-            target_alpha = 1.0 if st.working else 0.0
-            self._hud_alpha += (target_alpha - self._hud_alpha) * 0.28
+                    target_hud = 1.0 if st.working else 0.0
+                    self._hud_alpha += (target_hud - self._hud_alpha) * 0.30
 
-            if self._hud_alpha > 0.03:
-                hud_img = self._render_top_hud(st, now, self._hud_alpha)
-                if self.corner == "top_center":
-                    dst_x = (screen_w - HUD_W) // 2
-                else:
-                    dst_x = screen_w - HUD_W - 14
-                slide_offset = int((1.0 - self._hud_alpha) * -18)
-                dst_y = 10 + slide_offset
+                    if self._hud_alpha > 0.03:
+                        hud_img = self._render_top_hud(st, now, self._hud_alpha)
+                        dst_x = (screen_w - HUD_W) // 2 if self.corner == "top_center" else (screen_w - HUD_W - 14)
+                        dst_y = 10 + int((1.0 - self._hud_alpha) * -16)
+                        _push_rgba_to_layered_window(hud_hwnd, hud_img, dst_x, dst_y)
+                        if not hud_shown:
+                            user32.ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE)
+                            hud_shown = True
+                    elif hud_shown:
+                        user32.ShowWindow(hud_hwnd, SW_HIDE)
+                        hud_shown = False
 
-                _push_rgba_to_layered_window(hud_hwnd, hud_img, dst_x, dst_y)
-                if not hud_shown:
-                    user32.ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE)
-                    hud_shown = True
-            elif hud_shown:
-                user32.ShowWindow(hud_hwnd, SW_HIDE)
-                hud_shown = False
+                    active_cursor = (
+                        st.cursor_visible
+                        or st.working
+                        or st.click_pulse_until > now
+                        or st.scroll_pulse_until > now
+                    )
+                    target_spot = 1.0 if active_cursor else 0.0
+                    self._spot_alpha += (target_spot - self._spot_alpha) * 0.32
 
-            active_cursor = (
-                st.cursor_visible
-                or st.working
-                or st.click_pulse_until > now
-                or st.scroll_pulse_until > now
-            )
-            target_spot = 1.0 if active_cursor else 0.0
-            self._spot_alpha += (target_spot - self._spot_alpha) * 0.32
+                    if self._spot_alpha > 0.03:
+                        spot_img = self._render_spotlight_cursor(st, now, self._spot_alpha)
+                        _push_rgba_to_layered_window(
+                            spot_hwnd, spot_img, st.x - SPOT_HALF, st.y - SPOT_HALF
+                        )
+                        if not spot_shown:
+                            user32.ShowWindow(spot_hwnd, SW_SHOWNOACTIVATE)
+                            spot_shown = True
+                    elif spot_shown:
+                        user32.ShowWindow(spot_hwnd, SW_HIDE)
+                        spot_shown = False
+                except Exception:
+                    logger.exception("Overlay render iteration failed; continuing.")
 
-            if self._spot_alpha > 0.03:
-                spot_img = self._render_spotlight_cursor(st, now, self._spot_alpha)
-                _push_rgba_to_layered_window(
-                    spot_hwnd, spot_img, st.x - SPOT_HALF, st.y - SPOT_HALF
-                )
-                if not spot_shown:
-                    user32.ShowWindow(spot_hwnd, SW_SHOWNOACTIVATE)
-                    spot_shown = True
-            elif spot_shown:
-                user32.ShowWindow(spot_hwnd, SW_HIDE)
-                spot_shown = False
-
-            time.sleep(0.016)
+                time.sleep(0.016)
+        except Exception:
+            logger.exception("Overlay worker failed.")
+            self._ready.set()
+        finally:
+            ole32.CoUninitialize()

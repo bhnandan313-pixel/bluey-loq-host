@@ -225,16 +225,35 @@
       </section>
 
       <section class="card">
-        <h2>OpenRouter <span class="badge" id="orStatus">Checking</span></h2>
-        <label>OpenRouter API Key (saved in Windows Credential Manager)</label>
+        <h2>API Settings</h2>
+        <label for="nimKeyInput">NVIDIA NIM API Key (nvapi-...)</label>
         <div class="row">
-          <input type="password" id="orKeyInput" placeholder="sk-or-v1-..." class="grow" />
-          <button onclick="saveSecret('openrouter', 'orKeyInput')">Save</button>
+          <input type="password" id="nimKeyInput" placeholder="nvapi-..." class="grow" autocomplete="new-password" />
+          <span class="badge" id="nimStatus">Not configured</span>
+          <button class="danger sm" onclick="clearSecret('nvidia')">Remove</button>
         </div>
+
+        <label for="orKeyInput">OpenRouter API Key (sk-or-v1-...)</label>
+        <div class="row">
+          <input type="password" id="orKeyInput" placeholder="sk-or-v1-..." class="grow" autocomplete="new-password" />
+          <span class="badge" id="orStatus">Not configured</span>
+          <button class="danger sm" onclick="clearSecret('openrouter')">Remove</button>
+        </div>
+
+        <label for="primaryProviderSelect">Primary Provider</label>
+        <div class="row">
+          <select id="primaryProviderSelect" class="grow">
+            <option value="nvidia">NVIDIA NIM first → OpenRouter backup</option>
+            <option value="openrouter">OpenRouter first → NVIDIA NIM backup</option>
+          </select>
+          <button onclick="saveApiSettings()">Save Keys</button>
+        </div>
+        <p class="note">Keys are saved in this host's .env file. Leave a key blank to keep its currently loaded value.</p>
         <div class="row" style="margin-top: 8px;">
+          <button class="secondary sm grow" onclick="loadNvidiaModels()">Show NVIDIA NIM Models</button>
           <button class="secondary sm grow" onclick="loadOpenRouterModels()">Load All OpenRouter Models</button>
-          <button class="danger sm" onclick="clearSecret('openrouter')">Remove Key</button>
         </div>
+        <p class="note" id="nimCatalogNote">NVIDIA NIM models are included in each default task lane.</p>
         <p class="note" id="orCatalogNote">Fetches the full OpenRouter catalog (vision, tools, reasoning, free & paid).</p>
       </section>
 
@@ -295,7 +314,8 @@
           <div class="row">
             <div style="width:160px;">
               <label>Manual Provider</label>
-              <select id="manualProviderSelect">
+              <select id="manualProviderSelect" onchange="onManualProviderChanged()">
+                <option value="nvidia">nvidia</option>
                 <option value="openrouter">openrouter</option>
                 <option value="ollama">ollama</option>
                 <option value="github_models">github_models</option>
@@ -321,6 +341,7 @@
 
         <div class="row" style="margin-top: 10px;">
           <select id="customProvider" style="width: 150px;">
+            <option value="nvidia">nvidia</option>
             <option value="openrouter">openrouter</option>
             <option value="ollama">ollama</option>
             <option value="github_models">github_models</option>
@@ -336,6 +357,7 @@
           <input type="text" id="modelSearch" class="grow" placeholder="Search all OpenRouter, Ollama & GitHub models (e.g. gemini, claude, qwen, llama, free)..." oninput="renderCatalog()" />
           <select id="providerFilter" style="width: 165px;" onchange="renderCatalog()">
             <option value="all">All Providers</option>
+            <option value="nvidia">NVIDIA NIM</option>
             <option value="openrouter">OpenRouter</option>
             <option value="ollama">Ollama (Local)</option>
             <option value="github_models">GitHub / Foundry</option>
@@ -388,7 +410,7 @@
       settings: null,
       activeLane: "vision",
       maskToken: true,
-      catalogs: { openrouter: [], ollama: [], github_models: [] },
+      catalogs: { nvidia: [], openrouter: [], ollama: [], github_models: [] },
       filters: { vision: false, tools: false, reasoning: false, free: false }
     };
 
@@ -424,6 +446,7 @@
       dispatchAgentStatus(data.status.agent_status || { working: false, label: "Ready" });
       renderEvents(data.status.recent_events || []);
       connectDashboardWs();
+      loadNvidiaModels();
       loadOpenRouterModels(true);
       loadOllamaModels(true);
       loadGithubModels(true);
@@ -455,8 +478,11 @@
       renderPairUrl();
 
       const creds = cfg.credentials || {};
+      const nimStatus = document.getElementById("nimStatus");
+      nimStatus.textContent = creds.nvidia_key_status || "Not configured";
+      nimStatus.className = creds.nvidia_configured ? "badge ollama" : "badge";
       const orStatus = document.getElementById("orStatus");
-      orStatus.textContent = creds.openrouter_configured ? "Key Active" : "No Key";
+      orStatus.textContent = creds.openrouter_key_status || "Not configured";
       orStatus.className = creds.openrouter_configured ? "badge ollama" : "badge";
 
       const ghStatus = document.getElementById("ghStatus");
@@ -467,11 +493,23 @@
       document.getElementById("ghUrlInput").value = cfg.github_models_base_url || "";
       document.getElementById("routingModeSelect").value = cfg.routing_mode;
       document.getElementById("raceWidthSelect").value = String(cfg.race_width);
+      document.getElementById("primaryProviderSelect").value = cfg.primary_provider || "nvidia";
       document.getElementById("manualProviderSelect").value = cfg.manual_provider;
       document.getElementById("manualModelInput").value = cfg.manual_model;
       document.getElementById("manualBox").style.display = cfg.routing_mode === "manual" ? "block" : "none";
 
       renderLaneQueue();
+    }
+
+    function onManualProviderChanged() {
+      const defaults = {
+        nvidia: "nvidia/llama-3.3-nemotron-super-49b-v1",
+        openrouter: "google/gemini-2.5-flash",
+        ollama: "qwen3.5:9b",
+        github_models: "openai/gpt-4.1-mini"
+      };
+      document.getElementById("manualModelInput").value =
+        defaults[document.getElementById("manualProviderSelect").value] || "";
     }
 
     function renderPairUrl() {
@@ -585,6 +623,29 @@
       }
     }
 
+    async function saveApiSettings() {
+      const payload = {
+        nvidia_api_key: document.getElementById("nimKeyInput").value.trim(),
+        openrouter_api_key: document.getElementById("orKeyInput").value.trim(),
+        primary_provider: document.getElementById("primaryProviderSelect").value
+      };
+      try {
+        const res = await api("/api/provider-settings", {
+          method: "PUT",
+          body: JSON.stringify(payload)
+        });
+        state.settings = res.settings;
+        document.getElementById("nimKeyInput").value = "";
+        document.getElementById("orKeyInput").value = "";
+        syncUiFromState();
+        showToast("API keys and primary provider saved.");
+        loadNvidiaModels();
+        loadOpenRouterModels(true);
+      } catch (err) {
+        showToast(`Saving API settings failed: ${err.message}`);
+      }
+    }
+
     async function saveSecret(provider, inputId) {
       const input = document.getElementById(inputId);
       const apiKey = input.value.trim();
@@ -599,6 +660,7 @@
         syncUiFromState();
         showToast(`Saved ${provider} key securely.`);
         if (provider === "openrouter") loadOpenRouterModels();
+        if (provider === "nvidia") loadNvidiaModels();
         if (provider === "github_models") loadGithubModels();
       } catch (err) {
         showToast(`Key save failed: ${err.message}`);
@@ -637,6 +699,18 @@
         if (!silent) showToast(`Loaded ${res.count} OpenRouter models.`);
       } catch (err) {
         document.getElementById("orCatalogNote").textContent = `OpenRouter catalog error: ${err.message}`;
+      }
+    }
+
+    async function loadNvidiaModels() {
+      try {
+        const res = await api("/api/models/nvidia");
+        state.catalogs.nvidia = res.models || [];
+        document.getElementById("nimCatalogNote").textContent =
+          `Loaded ${res.count} NVIDIA NIM models.`;
+        renderCatalog();
+      } catch (err) {
+        document.getElementById("nimCatalogNote").textContent = `NVIDIA model error: ${err.message}`;
       }
     }
 
@@ -689,6 +763,7 @@
       const q = document.getElementById("modelSearch").value.trim().toLowerCase();
       const prov = document.getElementById("providerFilter").value;
       const all = [
+        ...state.catalogs.nvidia,
         ...state.catalogs.openrouter,
         ...state.catalogs.ollama,
         ...state.catalogs.github_models
