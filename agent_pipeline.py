@@ -1,11 +1,22 @@
 import os
 import re
-import time
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-MAX_AGENT_STEPS = 12  # Raised from 6 so multi-step desktop tasks complete cleanly
+MAX_AGENT_STEPS = 12
+
+# Shortcut-First & Misclick-Recovery rules appended to the agent's system prompt
+BLUEY_DESKTOP_SYSTEM_PROMPT = """
+WINDOW CONTROL & RECOVERY RULES (MANDATORY):
+1. SHORTCUT-FIRST MAXIMIZE: To maximize the active window, ALWAYS prefer `hotkey` with `["win", "up"]` (or `["f11"]` for fullscreen video) instead of clicking the tiny top-right Maximize icon next to Close (X). Only click the Maximize icon if the user explicitly asks to click the button or if `["win", "up"]` did not expand the window.
+2. FINDING MINIMIZED OR HIDDEN WINDOWS: If the user asks to open, switch to, or maximize an app/tab (such as YouTube or Edge) and it is NOT visible on the current screen, do NOT give up immediately. First press `hotkey` with `["win", "tab"]` to open Windows Task View, inspect all open window thumbnails, click the matching window to bring it to the front, and then press `["win", "up"]` if maximizing was requested.
+3. VERIFY EVERY ACTION: After every click or hotkey, inspect the resulting screenshot before concluding.
+4. SELF-CORRECTION ON MISCLICK:
+   - If a click accidentally navigates to an unintended page or video, press `["alt", "left"]` (browser Back) before retrying.
+   - If a click accidentally minimizes the window, press `["win", "tab"]` or click its taskbar icon to restore it, then use `["win", "up"]`.
+   - If a click accidentally closes a tab or browser window, press `["ctrl", "shift", "t"]` to reopen it before continuing.
+""".strip()
 
 # Action keywords that MUST use Vision / Tools rather than text-only Simple lane
 DESKTOP_ACTION_PATTERN = re.compile(
@@ -17,6 +28,17 @@ DESKTOP_ACTION_PATTERN = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+
+
+def is_close_intent(text: str) -> bool:
+    return bool(re.search(r"\b(close|exit|quit|dismiss|shut)\b", text or "", re.IGNORECASE))
+
+
+def augment_system_prompt(base_prompt: str = "") -> str:
+    clean = (base_prompt or "").strip()
+    if BLUEY_DESKTOP_SYSTEM_PROMPT in clean:
+        return clean
+    return f"{clean}\n\n{BLUEY_DESKTOP_SYSTEM_PROMPT}".strip()
 
 
 def is_ollama_alive(base_url: str = "http://127.0.0.1:11434", timeout_s: float = 0.25) -> bool:

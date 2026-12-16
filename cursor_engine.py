@@ -1,6 +1,7 @@
 import asyncio
 import ctypes
 import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional, Tuple
@@ -42,16 +43,18 @@ MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_WHEEL = 0x0800
 
+CLOSE_INTENT_RE = re.compile(r"\b(close|exit|quit|dismiss|shut)\b", re.IGNORECASE)
+
 
 @dataclass
 class CursorConfig:
-    glide_duration_s: float = 0.46      # Smooth natural glide
-    glide_hz: int = 90                  # 90 Hz hardware-paced interpolation
-    hover_settle_s: float = 0.13        # Let browser/OS hover state activate before click
+    glide_duration_s: float = 0.46
+    glide_hz: int = 90
+    hover_settle_s: float = 0.13
     click_hold_s: float = 0.055
     post_action_settle_s: float = 0.28
-    telemetry_hz: float = 30.0          # Smooth phone HUD eye/cursor tracking
-    snap_radius_px: int = 34            # Snap near-misses to exact UIA icon center
+    telemetry_hz: float = 30.0
+    snap_radius_px: int = 34
 
 
 class SmoothCursorEngine:
@@ -62,6 +65,7 @@ class SmoothCursorEngine:
         self._lock = asyncio.Lock()
         self._working = False
         self._working_label = ""
+        self._active_goal = ""
         self._last_norm: Tuple[float, float] = (0.5, 0.5)
 
     def screen_size(self) -> Tuple[int, int]:
@@ -88,9 +92,15 @@ class SmoothCursorEngine:
         cy = max(0.0, min(1.0, float(ny)))
         return int(round(cx * (w - 1))), int(round(cy * (h - 1)))
 
+    def set_active_goal(self, goal: str) -> None:
+        """Stores the current user command so click guards know if Close was requested."""
+        self._active_goal = (goal or "").strip()
+
     def set_working(self, active: bool, label: str = "") -> None:
         self._working = active
         self._working_label = label
+        if not active:
+            self._active_goal = ""
         if self.overlay is not None:
             if hasattr(self.overlay, "set_working_state"):
                 self.overlay.set_working_state(active, label)
@@ -99,11 +109,20 @@ class SmoothCursorEngine:
 
     @staticmethod
     def _ease_out_quint(t: float) -> float:
-        # Responsive launch with silky deceleration directly onto the target icon
         return 1.0 - pow(1.0 - max(0.0, min(1.0, t)), 5)
 
-    def _snap_to_ui_control_center(self, px: int, py: int) -> Tuple[int, int]:
-        """Refines slightly offset Vision coordinates to the exact center of small buttons/icons."""
+    def _is_close_allowed(self, hint: Optional[str], allow_close: Optional[bool]) -> bool:
+        if allow_close is not None:
+            return bool(allow_close)
+        combined = f"{self._active_goal} {hint or ''} {self._working_label}"
+        return bool(CLOSE_INTENT_RE.search(combined))
+
+    def _snap_to_ui_control_center(
+        self, px: int, py: int, allow_close: bool = False
+    ) -> Tuple[int, int]:
+        """Refines vision coordinates to exact UI control centers and guards top-right Close."""
+        screen_w, _ = self.screen_size()
+
         try:
             import comtypes
             import comtypes.client
@@ -114,24 +133,36 @@ class SmoothCursorEngine:
                     "{ff48dba4-60ef-4201-aa87-54103eef594e}",
                     interface=comtypes.gen.UIAutomationClient.IUIAutomation,
                 )
-                pt = POINT(px, py)
-                el = uia.ElementFromPoint(pt)
-                if not el:
-                    return px, py
-
-                rect = el.CurrentBoundingRectangle
-                rw = rect.right - rect.left
-                rh = rect.bottom - rect.top
-                # Only snap to compact controls/icons (never giant container panes)
-                if 12 <= rw <= 240 and 12 <= rh <= 120:
-                    cx = int(round((rect.left + rect.right) / 2.0))
+                el = uia.ElementFromPoint(POINT(px, py))
+                if el:
+                    name = (el.CurrentName or "").strip().lower()
+                    rect = el.CurrentBoundingRectangle
+                    rw = rect.right - rect.left
+                    rh = rect.bottom - rect.top
                     cy = int(round((rect.top + rect.bottom) / 2.0))
-                    if math.hypot(cx - px, cy - py) <= self.cfg.snap_radius_px:
-                        return cx, cy
+
+                    if not allow_close and name in ("close", "close window") and py < 75 and px > (screen_w - 200):
+                        shifted_x = max(0, int(rect.left - max(24, rw // 2)))
+                        max_el = uia.ElementFromPoint(POINT(shifted_x, cy))
+                        if max_el:
+                            mrect = max_el.CurrentBoundingRectangle
+                            mcx = int(round((mrect.left + mrect.right) / 2.0))
+                            mcy = int(round((mrect.top + mrect.bottom) / 2.0))
+                            return mcx, mcy
+                        return shifted_x, cy
+
+                    if 12 <= rw <= 240 and 12 <= rh <= 120:
+                        cx = int(round((rect.left + rect.right) / 2.0))
+                        if math.hypot(cx - px, cy - py) <= self.cfg.snap_radius_px:
+                            return cx, cy
             finally:
                 comtypes.CoUninitialize()
         except Exception:
             pass
+
+        if not allow_close and py < 56 and px > (screen_w - 62):
+            return max(0, screen_w - 96), py
+
         return px, py
 
     async def smooth_move_norm(
@@ -142,12 +173,14 @@ class SmoothCursorEngine:
         broadcast_fn: Optional[Callable[[dict], Awaitable[None]]] = None,
         duration_s: Optional[float] = None,
         snap_to_icon: bool = False,
+        allow_close: Optional[bool] = None,
     ) -> Tuple[float, float]:
         async with self._lock:
             target_x, target_y = self.norm_to_px(nx, ny)
             if snap_to_icon:
+                can_close = self._is_close_allowed(hint, allow_close)
                 target_x, target_y = await asyncio.to_thread(
-                    self._snap_to_ui_control_center, target_x, target_y
+                    self._snap_to_ui_control_center, target_x, target_y, can_close
                 )
 
             start_x, start_y = self.get_pos_px()
@@ -160,7 +193,6 @@ class SmoothCursorEngine:
             if dist < 10:
                 dur = 0.09
             else:
-                # Scale duration gently by screen distance for natural feel
                 dur = max(0.24, min(0.62, dur * (0.65 + 0.55 * (dist / max(1, w)))))
 
             frame_interval = 1.0 / self.cfg.glide_hz
@@ -212,6 +244,7 @@ class SmoothCursorEngine:
         clicks: int = 1,
         hint: Optional[str] = None,
         broadcast_fn: Optional[Callable[[dict], Awaitable[None]]] = None,
+        allow_close: Optional[bool] = None,
     ) -> dict:
         if broadcast_fn is not None:
             await broadcast_fn({
@@ -226,9 +259,9 @@ class SmoothCursorEngine:
             hint=hint or "Target",
             broadcast_fn=broadcast_fn,
             snap_to_icon=True,
+            allow_close=allow_close,
         )
 
-        # Let Windows/browser register hover before clicking
         await asyncio.sleep(self.cfg.hover_settle_s)
 
         if self.overlay is not None and hasattr(self.overlay, "pulse_click"):

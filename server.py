@@ -24,7 +24,8 @@ from providers import (
     OpenRouterProvider,
     ProviderError,
 )
-from router import ModelRacer
+from router import ModelRacer, classify_task
+from smart_supervisor import SupervisedSessionState, run_supervised_task
 from screen_and_input import (
     ActionExecutor,
     HostSafetyState,
@@ -124,6 +125,7 @@ class BlueyHostRuntime:
         self.cursor_telemetry_task: asyncio.Task[None] | None = None
         self.recent_events: list[dict[str, Any]] = []
         self._agent_lock = asyncio.Lock()
+        self.supervisor_state = SupervisedSessionState()
 
     def pairing_url(self) -> str:
         scheme = "wss" if (CONFIG.tls_certfile and CONFIG.tls_keyfile) else "ws"
@@ -290,6 +292,7 @@ class BlueyHostRuntime:
             }
 
         async with self._agent_lock:
+            self.cursor.set_active_goal(prompt)
             self.cursor.set_working(True, "Bluey: Thinking…")
 
             try:
@@ -333,6 +336,116 @@ class BlueyHostRuntime:
                         )
 
                 try:
+                    classification = classify_task(
+                        prompt,
+                        has_image=image_b64 is not None,
+                        force_lane=lane,
+                    )
+                    use_supervisor = (
+                        classification.use_tools
+                        or self.supervisor_state.awaiting_user_reply
+                    )
+
+                    if use_supervisor:
+                        last_outcome: dict[str, Any] | None = None
+                        supervisor_pending: dict[str, Any] | None = None
+                        first_image = image_b64
+
+                        async def run_vision_executor(guided_prompt: str) -> str:
+                            nonlocal last_outcome, supervisor_pending, first_image
+                            outcome = await self.agent_runner.run_turn(
+                                prompt=guided_prompt,
+                                image_b64=first_image,
+                                force_lane="vision",
+                                on_update=on_progress,
+                            )
+                            first_image = None
+                            last_outcome = {
+                                "status": outcome.status,
+                                "reply": outcome.reply,
+                                "lane": outcome.lane,
+                                "provider": outcome.winner_provider,
+                                "model": outcome.winner_model,
+                                "latency_ms": outcome.latency_ms,
+                                "tool_calls": outcome.tool_calls,
+                                "attempts": outcome.attempts,
+                            }
+                            if outcome.status == "needs_confirmation" and outcome.pending_action:
+                                supervisor_pending = {
+                                    "pending_action": outcome.pending_action,
+                                    "action_result": outcome.action_result,
+                                }
+                                win_title = str((outcome.action_result or {}).get("window_title", ""))
+                                return (
+                                    f"Execution paused for confirmation. "
+                                    f"Window: {win_title or 'unknown'}."
+                                )
+                            if outcome.status == "frozen":
+                                return "Execution stopped because desktop input is frozen."
+                            if outcome.status == "max_steps":
+                                return outcome.reply
+                            return outcome.reply or "The executor completed without additional text."
+
+                        async def supervisor_progress(message: str) -> None:
+                            await on_progress({
+                                "stage": "supervisor",
+                                "message": message,
+                            })
+
+                        supervised = await run_supervised_task(
+                            user_input=prompt,
+                            state=self.supervisor_state,
+                            run_vision_executor=run_vision_executor,
+                            broadcast_progress=supervisor_progress,
+                            max_supervision_rounds=5,
+                            api_key=SETTINGS.get_secret("openrouter"),
+                            base_url=CONFIG.openrouter_base_url,
+                        )
+
+                        if supervisor_pending:
+                            pending_action = supervisor_pending["pending_action"]
+                            action_result = supervisor_pending["action_result"]
+                            win_title = str((action_result or {}).get("window_title", ""))
+                            pending_id = self.create_pending_approval(pending_action, win_title)
+                            payload = {
+                                "type": "agent_result",
+                                "status": "needs_confirmation",
+                                "reply": supervised["reply"],
+                                "lane": "vision",
+                                "pending_id": pending_id,
+                                "pending_action": pending_action,
+                                "action_result": action_result,
+                            }
+                            if last_outcome:
+                                payload.update({
+                                    "provider": last_outcome["provider"],
+                                    "model": last_outcome["model"],
+                                    "latency_ms": last_outcome["latency_ms"],
+                                    "tool_calls": last_outcome["tool_calls"],
+                                    "attempts": last_outcome["attempts"],
+                                })
+                            await self.push_dashboard_event(
+                                "approval",
+                                f"Paused for phone approval: {pending_action.get('action')} on {win_title}",
+                            )
+                            return payload
+
+                        payload = {
+                            "type": "agent_result",
+                            "status": supervised["status"],
+                            "reply": supervised["reply"],
+                            "lane": "vision",
+                        }
+                        if last_outcome:
+                            payload.update({
+                                "provider": last_outcome["provider"],
+                                "model": last_outcome["model"],
+                                "latency_ms": last_outcome["latency_ms"],
+                                "tool_calls": last_outcome["tool_calls"],
+                                "attempts": last_outcome["attempts"],
+                            })
+                        return payload
+
                     outcome = await self.agent_runner.run_turn(
                         prompt=prompt,
                         image_b64=image_b64,

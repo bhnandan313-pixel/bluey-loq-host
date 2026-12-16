@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
-from agent_pipeline import MAX_AGENT_STEPS, SessionTaskMemory
+from agent_pipeline import MAX_AGENT_STEPS, SessionTaskMemory, augment_system_prompt
 from providers import ProviderError
 from router import ModelRacer, classify_task
 
@@ -521,7 +521,12 @@ class AgentRunner:
             self.session_memory.completed_steps.clear()
             self.session_memory.interrupted_by_limit = False
         tools_for_turn = TOOL_DEFINITIONS if classification.use_tools else None
-        sys_prompt = TOOL_SYSTEM_PROMPT if classification.use_tools else TEXT_SYSTEM_PROMPT
+        base_prompt = TOOL_SYSTEM_PROMPT if classification.use_tools else TEXT_SYSTEM_PROMPT
+        sys_prompt = (
+            augment_system_prompt(base_prompt)
+            if classification.use_tools
+            else base_prompt
+        )
 
         user_content: Any = resolved_prompt
         if normalized_image is not None:
